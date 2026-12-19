@@ -48,6 +48,13 @@ and `master`. When asked to publish:
 3. Push both `stage` and `master` to `origin`.
 4. Check out `stage` again.
 
+**Lockfiles.** Every `package-lock.json` is committed, so deployments install
+the exact versions that were tested. A dependency change commits its updated
+lockfile.
+
+**PUL website.** www.perthulti.com is offline on purpose. Its being down is
+not an issue to report or ask about.
+
 ## Domain rules
 
 - **Team colours** are `hsla(...)` strings taken from
