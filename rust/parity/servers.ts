@@ -234,7 +234,7 @@ export async function startRustServer(options: TStartOptions): Promise<IServer> 
     }),
     path.join(options.workDir, 'rust-server.log'),
   )
-  await proc.waitFor(/^Started: DEV MASTER/)
+  await proc.waitFor(/^Server listening on/)
   return {
     kind: 'rust',
     url: `http://127.0.0.1:${port}`,
