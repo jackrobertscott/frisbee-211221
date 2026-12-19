@@ -34,19 +34,10 @@ built before the latest code changes.
 ## Git workflow
 
 **One worktree per change.** Make each change in its own git worktree and
-branch. When the work is done, merge it back, then remove the worktree and
-delete the branch.
+branch.
 
 **Commit as you go.** Commit after each milestone. Commit messages are short
 lowercase word groups, e.g. `fix report sort order`.
-
-**Publishing.** The remote is `origin`; the publishing branches are `stage`
-and `master`. When asked to publish:
-
-1. Commit all current changes to `stage`.
-2. Merge `stage` into `master`.
-3. Push both `stage` and `master` to `origin`.
-4. Check out `stage` again.
 
 **Lockfiles.** Every `package-lock.json` is committed, so deployments install
 the exact versions that were tested. A dependency change commits its updated
