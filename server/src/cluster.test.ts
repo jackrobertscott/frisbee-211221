@@ -235,6 +235,8 @@ describe('attachWorkerClusterLifecycle', () => {
 
   beforeEach(() => {
     before = processListeners()
+    // vitest's worker exits on the `disconnect` these tests emit
+    for (const listener of before.disconnect) process.off('disconnect', listener)
     sent = []
     Object.defineProperty(process, 'send', {
       configurable: true,
@@ -253,9 +255,8 @@ describe('attachWorkerClusterLifecycle', () => {
     for (const listener of after.message) {
       if (!before.message.includes(listener)) process.off('message', listener)
     }
-    for (const listener of after.disconnect) {
-      if (!before.disconnect.includes(listener)) process.off('disconnect', listener)
-    }
+    for (const listener of after.disconnect) process.off('disconnect', listener)
+    for (const listener of before.disconnect) process.on('disconnect', listener)
     if (originalSend) Object.defineProperty(process, 'send', originalSend)
     else Reflect.deleteProperty(process, 'send')
   })
