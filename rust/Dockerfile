@@ -1,5 +1,5 @@
 # Multi-stage build of the Rust server. Build context: this `rust/` directory.
-ARG RUST_VERSION=1.97
+ARG RUST_VERSION=1.100
 ARG DEBIAN_RELEASE=trixie
 
 # 1) Builder: compile the release binaries
@@ -31,6 +31,7 @@ FROM debian:${DEBIAN_RELEASE}-slim AS runner
 # tini reaps the Chromium processes the exporter leaves behind and forwards
 # SIGTERM so the server can drain
 RUN apt-get update && \
+  apt-get upgrade -y && \
   apt-get install -y --no-install-recommends \
     ca-certificates \
     chromium \

@@ -67,7 +67,7 @@ impl Drop for ActiveGuard {
         // closed connections stop their tarpit and free its slot
         let _ = self
             .0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 Some(n.saturating_sub(1))
             });
     }
@@ -113,7 +113,7 @@ impl Tarpit {
     pub fn respond(&self, plan: &TarpitPlan) -> Response<Body> {
         let reserved = self
             .active
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < MAX_CONCURRENT_TARPITS).then_some(n + 1)
             })
             .is_ok();

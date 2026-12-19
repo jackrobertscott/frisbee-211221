@@ -8,14 +8,13 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "adm-zip": "^0.5.17",
-    "mongodb": "^7.2.0",
-    "playwright-core": "^1.56.1"
+    "adm-zip": "^0.6.1",
+    "mongodb": "^7.10.0",
+    "playwright-core": "^1.66.0"
   },
   "devDependencies": {
-    "@types/adm-zip": "^0.5.8",
-    "@types/node": "^24.12.2",
-    "tsx": "^4.21.0",
+    "@types/node": "^24.19.5",
+    "tsx": "^4.23.15",
     "typescript": "^6.0.3"
   }
 }

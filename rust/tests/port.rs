@@ -84,7 +84,7 @@ fn read_entries(buffer: &[u8]) -> BTreeMap<String, String> {
         let mut file = archive.by_index(index).unwrap();
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
-        entries.insert(file.name().to_string(), text);
+        entries.insert(file.name().unwrap().to_string(), text);
     }
     entries
 }
