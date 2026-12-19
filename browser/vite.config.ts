@@ -2,11 +2,37 @@
 import babel from '@rolldown/plugin-babel'
 import react, {reactCompilerPreset} from '@vitejs/plugin-react'
 import {resolve} from 'path'
-import {defineConfig} from 'vite'
+import {defineConfig, type Plugin} from 'vite'
+
+/**
+ * Links the league's home screen icon and manifest from `public/icons`. They
+ * go in the HTML itself so phones see them without waiting for the app to run.
+ */
+const homeScreenIcon = (): Plugin => {
+  let folder: string
+  return {
+    name: 'home-screen-icon',
+    configResolved: ({env}) => {
+      const leagueKey: string = env.VITE_LEAGUE_KEY || 'marlow'
+      folder = `/icons/${leagueKey === 'marlow' ? 'marlow' : 'pul'}`
+    },
+    transformIndexHtml: () => [
+      {
+        tag: 'link',
+        attrs: {rel: 'apple-touch-icon', href: `${folder}/apple-touch-icon.png`},
+      },
+      {
+        tag: 'link',
+        attrs: {rel: 'manifest', href: `${folder}/manifest.webmanifest`},
+      },
+    ],
+  }
+}
 
 export default defineConfig({
   plugins: [
     react(),
+    homeScreenIcon(),
     babel({
       presets: [reactCompilerPreset()],
     }),
