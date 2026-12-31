@@ -6,13 +6,20 @@ import {
 import {config} from '../../config'
 
 export const request = {
-  async send(path: string, payload?: unknown, token?: string) {
+  async send(
+    path: string,
+    payload?: unknown,
+    token?: string,
+    /** Lets the request finish after the page is left. */
+    keepalive?: boolean,
+  ) {
     if (!config.urlServer)
       throw serviceUnavailableError('Server url not set in config.', {
         errorCode: 'client.server_url_missing',
       })
     const response = await fetch(`${config.urlServer}${path}`, {
       method: 'POST',
+      keepalive,
       body: JSON.stringify({
         payload,
         created: Date.now(),

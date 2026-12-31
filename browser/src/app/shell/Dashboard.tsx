@@ -47,6 +47,7 @@ import {useColorMode} from '../../core/colorMode'
 import {Router} from '../../core/router/Router'
 import {useEndpoint} from '../../core/endpoints/useEndpoint'
 import {$SeasonList} from '../../core/endpoints/Season'
+import {loadOrReload} from '../../core/loadOrReload'
 import {navigate} from '../../core/router/navigate'
 import {primaryEmail} from '../common/users'
 import {JoinTeamDialog} from '../teams/JoinTeamDialog'
@@ -63,19 +64,29 @@ import {useShell} from './ShellProvider'
 
 /** Admin-only pages load on demand to keep the public bundle small. */
 const ReportsPage = lazy(() =>
-  import('../reports/ReportsPage').then((m) => ({default: m.ReportsPage})),
+  loadOrReload(() => import('../reports/ReportsPage')).then((m) => ({
+    default: m.ReportsPage,
+  })),
 )
 const SpiritPage = lazy(() =>
-  import('../spirit/SpiritPage').then((m) => ({default: m.SpiritPage})),
+  loadOrReload(() => import('../spirit/SpiritPage')).then((m) => ({
+    default: m.SpiritPage,
+  })),
 )
 const MvpPage = lazy(() =>
-  import('../mvp/MvpPage').then((m) => ({default: m.MvpPage})),
+  loadOrReload(() => import('../mvp/MvpPage')).then((m) => ({
+    default: m.MvpPage,
+  })),
 )
 const UsersPage = lazy(() =>
-  import('../users/UsersPage').then((m) => ({default: m.UsersPage})),
+  loadOrReload(() => import('../users/UsersPage')).then((m) => ({
+    default: m.UsersPage,
+  })),
 )
 const PortPage = lazy(() =>
-  import('../port/PortPage').then((m) => ({default: m.PortPage})),
+  loadOrReload(() => import('../port/PortPage')).then((m) => ({
+    default: m.PortPage,
+  })),
 )
 
 const MARLOW_SHOP_URL =

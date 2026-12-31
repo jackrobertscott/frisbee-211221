@@ -11,12 +11,26 @@ import {useMemo, useRef, useState} from 'react'
 import {TypeIoAll} from '@shared/torva'
 import {TEndpoint, TEndpointInput, TEndpointOutput} from './createEndpoint'
 import {readAuthState} from '../auth/authAccess'
-import {clearStoredAppState} from '../auth/authStorage'
+import {SEASON_STORAGE_KEY} from '../auth/authStorage'
 import {useAuth} from '../auth/useAuth'
 import {useMountedRef} from '../hooks/useMountedRef'
+import {storage} from '../storage'
+import {$SecurityCurrent} from './Security'
 
-const isMissingStoredRecord = (error: ReturnType<typeof toAppError>) => {
+const isMissingRecord = (error: ReturnType<typeof toAppError>) => {
   return error.errorCode === 'db.record_not_found'
+}
+
+/**
+ * Reloads onto the current season when the selected one no longer exists. Any
+ * other missing record (e.g. a fixture someone else just deleted) only needs
+ * its error message, so the user stays where they are.
+ */
+const leaveDeletedSeason = async (seasonId: string, token?: string) => {
+  const {season} = await $SecurityCurrent.fetch({seasonId}, token)
+  if (season.id === seasonId) return
+  storage.remove(SEASON_STORAGE_KEY)
+  window.location.replace('/')
 }
 
 export const useEndpoint = <
@@ -69,9 +83,10 @@ export const useEndpoint = <
           ) {
             auth.invalidate()
           }
-          if (isMissingStoredRecord(appError) && clearStoredAppState()) {
-            window.location.replace('/')
-          }
+          if (isMissingRecord(appError) && auth.season)
+            leaveDeletedSeason(auth.season.id, auth.current?.token).catch(
+              () => undefined,
+            )
           toast.error(getUserErrorMessage(appError))
           throw appError
         } finally {
@@ -79,5 +94,5 @@ export const useEndpoint = <
         }
       },
     }
-  }, [auth.current, loading])
+  }, [auth.current, auth.season?.id, loading])
 }

@@ -170,6 +170,7 @@ export function TeamsPage() {
           onSaved={(team) => {
             currentTeamSet(team)
             currentIdSet(team.id)
+            if (auth.current?.team?.id === team.id) auth.teamSet(team)
             list.set((data) =>
               data && {
                 ...data,
@@ -179,6 +180,8 @@ export function TeamsPage() {
             list.reload()
           }}
           onDeleted={() => {
+            if (current && auth.current?.team?.id === current.id)
+              auth.teamSet(undefined)
             close()
             list.reload()
           }}

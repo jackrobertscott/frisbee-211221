@@ -74,11 +74,11 @@ export function TallyDialog({
         gamesSet((gs) =>
           gs.map((g) => {
             const reported = reportedScores(data.reports, g)
-            // legacy behaviour: only fill scores that aren't already set
+            // only fill scores that aren't already set (0 is a set score)
             return {
               ...g,
-              team1Score: g.team1Score || reported?.team1,
-              team2Score: g.team2Score || reported?.team2,
+              team1Score: g.team1Score ?? reported?.team1,
+              team2Score: g.team2Score ?? reported?.team2,
             }
           }),
         )

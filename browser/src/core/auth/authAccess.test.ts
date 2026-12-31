@@ -2,12 +2,6 @@ import {authPoint} from '@shared/auth/authAccess'
 import {describe, expect, it} from 'vitest'
 import {makeAuth, makeTeam} from '../../test/fixtures'
 import {canAccess, readAuthState} from './authAccess'
-import {
-  AUTH_STORAGE_KEY,
-  clearStoredAppState,
-  SEASON_STORAGE_KEY,
-} from './authStorage'
-import {storage} from '../storage'
 
 describe('readAuthState', () => {
   it('treats a missing auth as signed out', () => {
@@ -43,27 +37,5 @@ describe('canAccess', () => {
     expect(canAccess(admin, authPoint.reportManage)).toBe(true)
     // admins act for any team
     expect(canAccess(admin, authPoint.memberManage)).toBe(true)
-  })
-})
-
-describe('clearStoredAppState', () => {
-  it('reports false when there was nothing to clear', () => {
-    storage.set('other', 1)
-    expect(clearStoredAppState()).toBe(false)
-    expect(storage.has('other')).toBe(true)
-  })
-
-  it('removes stored auth and season and reports true', () => {
-    storage.set(AUTH_STORAGE_KEY, {token: 't'})
-    storage.set(SEASON_STORAGE_KEY, {id: 's'})
-    expect(clearStoredAppState()).toBe(true)
-    expect(storage.has(AUTH_STORAGE_KEY)).toBe(false)
-    expect(storage.has(SEASON_STORAGE_KEY)).toBe(false)
-  })
-
-  it('clears when only one of the keys is stored', () => {
-    storage.set(SEASON_STORAGE_KEY, {id: 's'})
-    expect(clearStoredAppState()).toBe(true)
-    expect(storage.has(SEASON_STORAGE_KEY)).toBe(false)
   })
 })

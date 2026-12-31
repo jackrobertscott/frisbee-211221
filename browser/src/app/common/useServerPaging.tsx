@@ -27,19 +27,24 @@ export function useServerPaging(opts?: {pageSize?: number}) {
     pageSize,
     skip: (page - 1) * pageSize,
     limit: pageSize,
-    pager: (total: number) => (
-      <Pagination
-        page={page}
-        pageCount={Math.max(1, Math.ceil(total / pageSize))}
-        onPageChange={pageSet}
-        pageSize={pageSize}
-        pageSizeOptions={[10, 25, 50, 100]}
-        onPageSizeChange={(n) => {
-          pageSizeSet(n)
-          pageSet(1)
-        }}
-        total={total}
-      />
-    ),
+    pager: (total: number) => {
+      const pageCount = Math.max(1, Math.ceil(total / pageSize))
+      // deleting the last row of the last page leaves this page past the end
+      if (total > 0 && page > pageCount) pageSet(pageCount)
+      return (
+        <Pagination
+          page={page}
+          pageCount={pageCount}
+          onPageChange={pageSet}
+          pageSize={pageSize}
+          pageSizeOptions={[10, 25, 50, 100]}
+          onPageSizeChange={(n) => {
+            pageSizeSet(n)
+            pageSet(1)
+          }}
+          total={total}
+        />
+      )
+    },
   }
 }
