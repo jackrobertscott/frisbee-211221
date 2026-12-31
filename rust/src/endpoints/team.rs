@@ -1,7 +1,7 @@
 //! Port of `server/src/endpoints/Team.ts` — endpoints for
 //! `shared/src/endpoints/TeamDef.ts` (`crate::shared::contract::team`).
 
-use crate::auth::require::{recheck_user, require_team_tx};
+use crate::auth::require::{recheck_admin, recheck_user, require_team_tx};
 use crate::db::Patch;
 use crate::http::endpoint::{Ctx, Endpoint};
 use crate::services::memberships::take_season_memberships;
@@ -105,11 +105,16 @@ async fn current_update(mut payload: Map<String, Value>, ctx: Ctx) -> AppResult<
 }
 
 async fn create(payload: Map<String, Value>, ctx: Ctx) -> AppResult<Team> {
-    ctx.require_access().await?;
-    SEASON
-        .get_one(ctx.db(), Season::ID.eq(string_field(&payload, "seasonId")))
-        .await?;
-    TEAM.create_one(ctx.db(), payload).await
+    let (user, session) = ctx.require_access().await?;
+    ctx.db()
+        .transaction(move |c| {
+            recheck_admin(c, &user, &session)?;
+            SEASON
+                .tx(c)
+                .get_one(&Season::ID.eq(string_field(&payload, "seasonId")))?;
+            TEAM.tx(c).create_one(payload)
+        })
+        .await
 }
 
 async fn update(mut payload: Map<String, Value>, ctx: Ctx) -> AppResult<Team> {

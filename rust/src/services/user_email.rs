@@ -203,23 +203,41 @@ fn assert_email_unused(c: &Connection, user: &User, email: &str) -> AppResult<()
 }
 
 /// `userEmail.add(user, email)`: adds an unverified email and sends its code.
-pub async fn add(state: &AppState, user: &User, email: &str) -> AppResult<User> {
+/// `authorize` runs in the transaction that adds it. The email is added before
+/// the code is sent, so a request that loses the email to another one never
+/// sends a code that can't work.
+pub async fn add(
+    state: &AppState,
+    user: &User,
+    email: &str,
+    authorize: impl FnOnce(&Connection) -> AppResult<()> + Send + 'static,
+) -> AppResult<User> {
     let value = assert_value_valid(email)?;
-    let (checked_user, checked) = (user.clone(), value.clone());
-    state
-        .db
-        .call(move |c| assert_email_unused(c, &checked_user, &checked))
-        .await?;
-    let raw_code = code_send(state, &value, &user.first_name, "Verify Email").await?;
-    let item = create(&state.config.jwt_secret, &value, false, Some(&raw_code))?;
-    edit_emails(&state.db, user, move |c, user| {
-        // it may have been taken while the code was being sent
-        assert_email_unused(c, user, &item.value)?;
+    let code = new_code();
+    let item = create(&state.config.jwt_secret, &value, false, Some(&code))?;
+    let added = item.clone();
+    let next = edit_emails(&state.db, user, move |c, user| {
+        authorize(c)?;
+        assert_email_unused(c, user, &added.value)?;
         let mut emails = user.emails.clone();
-        emails.push(item);
+        emails.push(added);
         Ok(emails)
     })
-    .await
+    .await?;
+    if let Err(error) = deliver_code(state, &value, &user.first_name, "Verify Email", &code).await {
+        // without its code the email is no use, so adding it can be retried
+        edit_emails(&state.db, user, move |_, user| {
+            Ok(user
+                .emails
+                .iter()
+                .filter(|email| email.verified || email.code != item.code)
+                .cloned()
+                .collect())
+        })
+        .await?;
+        return Err(error);
+    }
+    Ok(next)
 }
 
 /// `userEmail.remove(user, email)`: keeps at least one email and moves
@@ -334,7 +352,24 @@ pub async fn code_send(
     first_name: &str,
     subject: &str,
 ) -> AppResult<String> {
-    let code = normalize_code(&random_string(8));
+    let code = new_code();
+    deliver_code(state, email, first_name, subject, &code).await?;
+    Ok(code)
+}
+
+/// A random security code.
+pub fn new_code() -> String {
+    normalize_code(&random_string(8))
+}
+
+/// Sends `code` the way [`code_send`] does.
+pub async fn deliver_code(
+    state: &AppState,
+    email: &str,
+    first_name: &str,
+    subject: &str,
+    code: &str,
+) -> AppResult<()> {
     let code_sliced = format!("{}-{}", &code[..4], &code[4..8]);
     if !state.config.is_production {
         log::log(format!(
@@ -345,7 +380,7 @@ pub async fn code_send(
             email: email.into(),
             code: code_sliced,
         });
-        return Ok(code);
+        return Ok(());
     }
     state
         .mailer
@@ -355,8 +390,8 @@ pub async fn code_send(
             html: Some(code_email_html(first_name, &code_sliced)),
             ..Default::default()
         })
-        .await?;
-    Ok(code)
+        .await
+        .map(|_| ())
 }
 
 /// `userEmail.codeSave(user, email, code)`.
@@ -399,6 +434,35 @@ pub fn is_code_expired(user: &User, email: &str) -> AppResult<bool> {
         .is_some_and(|created| js::date::now_ms() > created + CODE_TTL_MS))
 }
 
+/// Replaces and sends the expired code on `user`. Does nothing when another
+/// request already replaced it, so the code that one sent keeps working.
+async fn replace_expired_code(
+    state: &AppState,
+    user: &User,
+    email: &str,
+    subject: &str,
+) -> AppResult<()> {
+    let code = new_code();
+    let expired = user.emails[require_email_index(user, email)?].code.clone();
+    let digest = hash::digest(&state.config.jwt_secret, &code);
+    let saved = digest.clone();
+    let value = email.to_string();
+    let next = edit_emails(&state.db, user, move |_, user| {
+        let mut emails = user.emails.clone();
+        let index = require_email_index(user, &value)?;
+        if emails[index].code == expired {
+            emails[index].code = digest;
+            emails[index].created_on = js::date::now_iso();
+        }
+        Ok(emails)
+    })
+    .await?;
+    if get(&next, email).is_some_and(|item| item.code == saved) {
+        deliver_code(state, email, &user.first_name, subject, &code).await?;
+    }
+    Ok(())
+}
+
 /// `userEmail.assertCodeValid(...)`: checks a submitted code. An expired code
 /// costs a delivery attempt and is replaced by a fresh one sent with
 /// `expired_subject`.
@@ -415,7 +479,7 @@ pub async fn assert_code_valid(
     }
     if is_code_expired(user, email)? {
         attempt_limit::consume(&state.db, AttemptKind::Delivery, email, ip).await?;
-        code_send_save(state, user, email, expired_subject).await?;
+        replace_expired_code(state, user, email, expired_subject).await?;
         return Err(bad_request_error(
             CODE_EXPIRED_MESSAGE,
             ErrorOptions::code("user.code_expired"),

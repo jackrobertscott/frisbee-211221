@@ -209,13 +209,7 @@ async fn sign_up(payload: SignUpPayload, ctx: Ctx) -> AppResult<AuthPayload> {
         return Err(user_email::already_exists(&payload.email));
     }
     attempt_limit::consume(db, AttemptKind::Delivery, &payload.email, &ctx.client_ip()).await?;
-    let code = user_email::code_send(
-        &ctx.state,
-        &payload.email,
-        &payload.first_name,
-        "Verify Email",
-    )
-    .await?;
+    let code = user_email::new_code();
     let email = user_email::create(&ctx.config().jwt_secret, &payload.email, true, Some(&code))?;
     let body = json!({
         "lastName": payload.last_name,
@@ -224,7 +218,22 @@ async fn sign_up(payload: SignUpPayload, ctx: Ctx) -> AppResult<AuthPayload> {
         "termsAccepted": payload.terms_accepted,
         "emails": [email],
     });
-    let user = user_email::create_user(db, payload.email, body).await?;
+    // created before the code is sent, so when two sign ups race for an email
+    // only the winner sends a code
+    let user = user_email::create_user(db, payload.email.clone(), body).await?;
+    if let Err(error) = user_email::deliver_code(
+        &ctx.state,
+        &payload.email,
+        &payload.first_name,
+        "Verify Email",
+        &code,
+    )
+    .await
+    {
+        // nobody can verify this account, so let them sign up again
+        USER.delete_one(db, User::ID.eq(&user.id)).await?;
+        return Err(error);
+    }
     let session =
         sessions::create_user_session(db, ctx.config(), &user, payload.user_agent.as_deref())
             .await?;

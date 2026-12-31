@@ -370,14 +370,49 @@ mod user_email_stale_user {
             vec![with(email(&app, "one@example.com"), |e| e.primary = true)],
         )
         .await;
-        add(&app.state, &user, "two@example.com").await.unwrap();
+        add(&app.state, &user, "two@example.com", |_| Ok(()))
+            .await
+            .unwrap();
         // `user` was read before two@example.com was added
-        let next = add(&app.state, &user, "three@example.com").await.unwrap();
+        let next = add(&app.state, &user, "three@example.com", |_| Ok(()))
+            .await
+            .unwrap();
         let values: Vec<&str> = next.emails.iter().map(|e| e.value.as_str()).collect();
         assert_eq!(
             values,
             ["one@example.com", "two@example.com", "three@example.com"]
         );
+    }
+
+    #[tokio::test]
+    async fn an_expired_code_does_not_replace_a_newer_one() {
+        let app = TestApp::new(vec![]);
+        let created_on = eleven_minutes_ago();
+        let user = create_user(
+            &app,
+            vec![with(email(&app, "newer@example.com"), |e| {
+                e.primary = true;
+                e.created_on = created_on.clone();
+            })],
+        )
+        .await;
+        // a resend lands after `user` was read for the expired code
+        let resent = code_send_save(&app.state, &user, "newer@example.com", "Resent")
+            .await
+            .unwrap();
+        let error = assert_code_valid(
+            &app.state,
+            &user,
+            "newer@example.com",
+            "ABCD1234",
+            "4.4.4.4",
+            "Expired",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.error_code, "user.code_expired");
+        let stored = USER.get_one(app.db(), User::ID.eq(&user.id)).await.unwrap();
+        assert_eq!(stored.emails[0].code, resent.emails[0].code);
     }
 
     #[tokio::test]

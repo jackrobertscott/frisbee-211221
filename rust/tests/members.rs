@@ -1038,4 +1038,39 @@ mod simultaneous_requests {
             .unwrap();
         assert_eq!(count, 1);
     }
+
+    #[tokio::test]
+    async fn adding_a_member_does_not_confirm_them_on_a_second_team() {
+        let server = TestServer::start().await;
+        let Setup {
+            admin,
+            season,
+            team,
+            ..
+        } = setup_team(&server, true).await;
+        let other = create_team(&server, &admin, &id(&season), "Other", json!({})).await;
+        let (actor, _) = confirmed_player(&server, &admin, &id(&team)).await;
+        // what merging two accounts can leave behind
+        MEMBER
+            .create_one(
+                server.db(),
+                json!({
+                    "userId": actor.user_id,
+                    "seasonId": season["id"],
+                    "teamId": other["id"],
+                    "pending": true,
+                }),
+            )
+            .await
+            .unwrap();
+        let response = server
+            .post_as(
+                "/MemberCreate",
+                json!({"teamId": other["id"], "email": actor.email}),
+                &admin.token,
+            )
+            .await;
+        assert_eq!(response.status, 409);
+        assert_eq!(response.body["errorCode"], "member.already_on_other_team");
+    }
 }

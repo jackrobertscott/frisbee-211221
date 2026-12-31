@@ -119,19 +119,27 @@ async fn create(payload: CreatePayload, ctx: Ctx) -> AppResult<Member> {
                 None => create_member_user(c, &jwt_secret, payload)?,
             };
             let members = take_season_memberships(c, &user.id, &team.season_id)?;
-            if let Some(member) = members.iter().find(|member| member.team_id == team.id) {
+            let (on_team, elsewhere): (Vec<_>, Vec<_>) = members
+                .into_iter()
+                .partition(|member| member.team_id == team.id);
+            // merged accounts can hold memberships of several teams
+            let allowed = match on_team.first() {
+                Some(member) => !member.pending || elsewhere.iter().all(|other| other.pending),
+                None => elsewhere.is_empty(),
+            };
+            if !allowed {
+                return Err(conflict_error(
+                    "User is already a member of another team.",
+                    ErrorOptions::code("member.already_on_other_team"),
+                ));
+            }
+            if let Some(member) = on_team.first() {
                 return MEMBER.tx(c).update_one(
                     &Member::ID.eq(&member.id),
                     &Patch::new()
                         .set(Member::PENDING, false)
                         .set(Member::UPDATED_ON, js::date::now_iso()),
                 );
-            }
-            if !members.is_empty() {
-                return Err(conflict_error(
-                    "User is already a member of another team.",
-                    ErrorOptions::code("member.already_on_other_team"),
-                ));
             }
             MEMBER.tx(c).create_one(json!({
                 "userId": user.id,

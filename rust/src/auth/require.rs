@@ -5,7 +5,9 @@ use super::sessions::{digest_request, is_session_valid, token_from_request};
 use crate::db::Db;
 use crate::http::endpoint::Ctx;
 use crate::shared::auth_access::AuthPoint;
-use crate::shared::errors::{AppResult, ErrorOptions, forbidden_error, unauthorized_error};
+use crate::shared::errors::{
+    AppError, AppResult, ErrorOptions, forbidden_error, unauthorized_error,
+};
 use crate::shared::schemas::{Member, Session, Team, User};
 use crate::tables::{MEMBER, SESSION, TEAM, USER};
 use rusqlite::Connection;
@@ -48,10 +50,7 @@ pub async fn require_access(ctx: &Ctx, point: AuthPoint) -> AppResult<(User, Ses
     let rule = point.rule();
     let is_admin = user.admin == Some(true);
     if rule.admin && !is_admin {
-        return Err(forbidden_error(
-            "Failed because user is not an admin.",
-            ErrorOptions::code("auth.admin_required"),
-        ));
+        return Err(admin_required());
     }
     if rule.team && !is_admin {
         let member = MEMBER
@@ -72,6 +71,13 @@ pub async fn require_access(ctx: &Ctx, point: AuthPoint) -> AppResult<(User, Ses
     Ok((user, session))
 }
 
+fn admin_required() -> AppError {
+    forbidden_error(
+        "Failed because user is not an admin.",
+        ErrorOptions::code("auth.admin_required"),
+    )
+}
+
 /// Re-reads the signed-in user inside a transaction, or 401 when the account
 /// or session has gone since the request was authorised. Writes that depend on
 /// who the user is check the returned record, not the one read earlier.
@@ -89,6 +95,15 @@ pub fn recheck_user(c: &Connection, user: &User, session: &Session) -> AppResult
             ErrorOptions::code("auth.token_invalid"),
         )),
     }
+}
+
+/// [`recheck_user`] for writes only admins may make.
+pub fn recheck_admin(c: &Connection, user: &User, session: &Session) -> AppResult<User> {
+    let user = recheck_user(c, user, session)?;
+    if user.admin != Some(true) {
+        return Err(admin_required());
+    }
+    Ok(user)
 }
 
 /// `requireTeam(user, teamId)`: the team and the user's confirmed membership.

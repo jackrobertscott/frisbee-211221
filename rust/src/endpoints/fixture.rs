@@ -1,6 +1,7 @@
 //! Port of `server/src/endpoints/Fixture.ts` — endpoints for
 //! `shared/src/endpoints/FixtureDef.ts` (`crate::shared::contract::fixture`).
 
+use crate::auth::require::recheck_admin;
 use crate::db::{Patch, Query};
 use crate::http::endpoint::{Ctx, Endpoint};
 use crate::js;
@@ -48,15 +49,20 @@ struct GeneratePayload {
 }
 
 async fn create(mut payload: Map<String, Value>, ctx: Ctx) -> AppResult<Fixture> {
-    let (user, _) = ctx.require_access().await?;
+    let (user, session) = ctx.require_access().await?;
     let season_id = payload
         .get("seasonId")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    SEASON.get_one(ctx.db(), Season::ID.eq(season_id)).await?;
-    payload.insert("userId".into(), Value::String(user.id));
-    FIXTURE.create_one(ctx.db(), payload).await
+    ctx.db()
+        .transaction(move |c| {
+            let user = recheck_admin(c, &user, &session)?;
+            SEASON.tx(c).get_one(&Season::ID.eq(season_id))?;
+            payload.insert("userId".into(), Value::String(user.id));
+            FIXTURE.tx(c).create_one(payload)
+        })
+        .await
 }
 
 async fn update(mut payload: Map<String, Value>, ctx: Ctx) -> AppResult<Fixture> {
@@ -83,7 +89,7 @@ async fn delete(payload: DeletePayload, ctx: Ctx) -> AppResult<()> {
 }
 
 async fn adjust_multiple(payload: AdjustMultiplePayload, ctx: Ctx) -> AppResult<CountResult> {
-    ctx.require_access().await?;
+    let (user, session) = ctx.require_access().await?;
     let adjustment = DateAdjustment {
         amount: payload.amount as i64,
         unit: payload.unit,
@@ -91,6 +97,7 @@ async fn adjust_multiple(payload: AdjustMultiplePayload, ctx: Ctx) -> AppResult<
     };
     ctx.db()
         .transaction(move |c| {
+            recheck_admin(c, &user, &session)?;
             let reference = FIXTURE.tx(c).get_one(
                 &Fixture::ID
                     .eq(&payload.reference_fixture_id)
@@ -122,9 +129,10 @@ async fn adjust_multiple(payload: AdjustMultiplePayload, ctx: Ctx) -> AppResult<
 }
 
 async fn generate(payload: GeneratePayload, ctx: Ctx) -> AppResult<()> {
-    let (user, _) = ctx.require_access().await?;
+    let (user, session) = ctx.require_access().await?;
     ctx.db()
         .transaction(move |c| {
+            let user = recheck_admin(c, &user, &session)?;
             let season = SEASON.tx(c).get_one(&Season::ID.eq(&payload.season_id))?;
             let teams = TEAM
                 .tx(c)

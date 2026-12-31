@@ -1,6 +1,7 @@
 //! Port of `server/src/endpoints/User.ts` — endpoints for
 //! `shared/src/endpoints/UserDef.ts` (`crate::shared::contract::user`).
 
+use crate::auth::require::{recheck_admin, recheck_user};
 use crate::auth::{attempt_limit, hash, sessions};
 use crate::db::Patch;
 use crate::http::endpoint::{Ctx, Endpoint};
@@ -121,7 +122,7 @@ async fn current_update(body: Value, ctx: Ctx) -> AppResult<UserSafe> {
 }
 
 async fn current_email_add(payload: EmailPayload, ctx: Ctx) -> AppResult<UserSafe> {
-    let (user, _) = ctx.require_access().await?;
+    let (user, session) = ctx.require_access().await?;
     attempt_limit::consume(
         ctx.db(),
         AttemptKind::Delivery,
@@ -129,7 +130,11 @@ async fn current_email_add(payload: EmailPayload, ctx: Ctx) -> AppResult<UserSaf
         &ctx.client_ip(),
     )
     .await?;
-    let next = user_email::add(&ctx.state, &user, &payload.email).await?;
+    let actor = user.clone();
+    let next = user_email::add(&ctx.state, &user, &payload.email, move |c| {
+        recheck_user(c, &actor, &session).map(|_| ())
+    })
+    .await?;
     Ok(select_safe_user_fields(&next))
 }
 
@@ -179,11 +184,14 @@ async fn current_email_remove(payload: EmailPayload, ctx: Ctx) -> AppResult<User
 }
 
 async fn email_add(payload: UserIdEmailPayload, ctx: Ctx) -> AppResult<UserSafe> {
-    ctx.require_access().await?;
+    let (actor, session) = ctx.require_access().await?;
     let user = USER
         .get_one(ctx.db(), User::ID.eq(&payload.user_id))
         .await?;
-    let next = user_email::add(&ctx.state, &user, &payload.email).await?;
+    let next = user_email::add(&ctx.state, &user, &payload.email, move |c| {
+        recheck_admin(c, &actor, &session).map(|_| ())
+    })
+    .await?;
     Ok(select_safe_user_fields(&next))
 }
 

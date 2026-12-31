@@ -1,7 +1,7 @@
 //! Port of `server/src/endpoints/Report.ts` — endpoints for
 //! `shared/src/endpoints/ReportDef.ts` (`crate::shared::contract::report`).
 
-use crate::auth::require::{recheck_user, require_team_tx};
+use crate::auth::require::{recheck_admin, recheck_user, require_team_tx};
 use crate::db::{Patch, Query};
 use crate::http::endpoint::{Ctx, Endpoint};
 use crate::js;
@@ -163,13 +163,14 @@ fn pick(body: &mut Map<String, Value>, key: &str, stored: &Option<String>) -> Op
 }
 
 async fn update(mut body: Map<String, Value>, ctx: Ctx) -> AppResult<Report> {
-    ctx.require_access().await?;
+    let (user, session) = ctx.require_access().await?;
     let report_id = match body.remove("reportId") {
         Some(Value::String(id)) => id,
         _ => String::new(),
     };
     ctx.db()
         .transaction(move |c| {
+            recheck_admin(c, &user, &session)?;
             let report = REPORT.tx(c).get_one(&Report::ID.eq(&report_id))?;
             let fixture = FIXTURE.tx(c).get_one(&Fixture::ID.eq(&report.fixture_id))?;
             let season = SEASON.tx(c).get_one(&Season::ID.eq(&fixture.season_id))?;
