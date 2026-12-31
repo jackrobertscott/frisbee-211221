@@ -177,9 +177,11 @@ impl Filter {
             Filter::Any { child, filter } => {
                 let child_alias = format!("{alias}_{}", child.field);
                 let inner = filter.to_sql(&child_alias, params);
+                // not a correlated EXISTS, which makes SQLite scan every parent
+                // row instead of starting from the child's index
                 format!(
-                    "EXISTS (SELECT 1 FROM \"{}\" {child_alias} WHERE {child_alias}.\"{}\" = {alias}.\"id\" AND {inner})",
-                    child.table, child.parent_column
+                    "{alias}.\"id\" IN (SELECT {child_alias}.\"{}\" FROM \"{}\" {child_alias} WHERE {inner})",
+                    child.parent_column, child.table
                 )
             }
         }
