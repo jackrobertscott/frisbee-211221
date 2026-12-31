@@ -4,8 +4,9 @@ mod common;
 
 use common::actors::{SignUp, create_season, sign_up, unique_email};
 use common::{CallOptions, Response, TestServer, assert_match};
-use frisbee::shared::schemas::Session;
-use frisbee::tables::SESSION;
+use frisbee::db::Patch;
+use frisbee::shared::schemas::{Season, Session};
+use frisbee::tables::{SEASON, SESSION};
 use serde_json::{Value, json};
 
 async fn set_password(server: &TestServer, email: &str, password: &str) -> Response {
@@ -355,4 +356,53 @@ mod security_endpoints {
         assert_eq!(invalid.status, 401);
         assert_eq!(invalid.body["errorCode"], Value::from("auth.token_invalid"));
     }
+}
+
+#[tokio::test]
+async fn visitors_get_the_newest_visible_season_before_a_hidden_one() {
+    let server = TestServer::start().await;
+    let admin = sign_up(
+        &server,
+        SignUp {
+            admin: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let visible = create_season(&server, &admin, json!({"name": "Visible"})).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let hidden = create_season(&server, &admin, json!({"name": "Next"})).await;
+    SEASON
+        .update_one(
+            server.db(),
+            Season::ID.eq(hidden["id"].as_str().unwrap()),
+            Patch::new().set(Season::IS_HIDDEN, true),
+        )
+        .await
+        .unwrap();
+    let response = server.post("/SecurityCurrent", json!({})).await;
+    assert_eq!(response.body["season"]["id"], visible["id"]);
+    let chosen = server
+        .post("/SecurityCurrent", json!({"seasonId": hidden["id"]}))
+        .await;
+    assert_eq!(chosen.body["season"]["id"], hidden["id"]);
+}
+
+#[tokio::test]
+async fn two_sign_ups_at_once_cannot_share_an_email() {
+    let server = TestServer::start().await;
+    let payload = json!({
+        "email": "Twice@example.com",
+        "firstName": "Two",
+        "lastName": "Times",
+        "genderMatching": "female",
+        "termsAccepted": true,
+    });
+    let (a, b) = tokio::join!(
+        server.post("/SecuritySignUp", payload.clone()),
+        server.post("/SecuritySignUp", payload.clone()),
+    );
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409], "{} {}", a.body, b.body);
 }

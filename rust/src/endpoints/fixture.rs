@@ -84,75 +84,72 @@ async fn delete(payload: DeletePayload, ctx: Ctx) -> AppResult<()> {
 
 async fn adjust_multiple(payload: AdjustMultiplePayload, ctx: Ctx) -> AppResult<CountResult> {
     ctx.require_access().await?;
-    let db = ctx.db();
-    let reference = FIXTURE
-        .get_one(db, Fixture::ID.eq(&payload.reference_fixture_id))
-        .await?;
-    let from = js::date::normalize(&reference.date).unwrap_or(reference.date);
-    let fixtures = FIXTURE
-        .get_many(
-            db,
-            Fixture::SEASON_ID
-                .eq(&payload.season_id)
-                .and_also(Fixture::DATE.gte(from)),
-            Query::new().sort([Fixture::DATE.asc()]),
-        )
-        .await?;
     let adjustment = DateAdjustment {
         amount: payload.amount as i64,
         unit: payload.unit,
         direction: payload.direction,
     };
-    for fixture in &fixtures {
-        FIXTURE
-            .update_one(
-                db,
-                Fixture::ID.eq(&fixture.id),
-                Patch::new()
-                    .set(
-                        Fixture::DATE,
-                        shift_fixture_date(&fixture.date, &adjustment),
-                    )
-                    .set(Fixture::UPDATED_ON, js::date::now_iso()),
-            )
-            .await?;
-    }
-    Ok(CountResult {
-        count: fixtures.len(),
-    })
+    ctx.db()
+        .transaction(move |c| {
+            let reference = FIXTURE.tx(c).get_one(
+                &Fixture::ID
+                    .eq(&payload.reference_fixture_id)
+                    .and_also(Fixture::SEASON_ID.eq(&payload.season_id)),
+            )?;
+            let from = js::date::normalize(&reference.date).unwrap_or(reference.date);
+            let fixtures = FIXTURE.tx(c).get_many(
+                &Fixture::SEASON_ID
+                    .eq(&payload.season_id)
+                    .and_also(Fixture::DATE.gte(from)),
+                &Query::new().sort([Fixture::DATE.asc()]),
+            )?;
+            for fixture in &fixtures {
+                FIXTURE.tx(c).update_one(
+                    &Fixture::ID.eq(&fixture.id),
+                    &Patch::new()
+                        .set(
+                            Fixture::DATE,
+                            shift_fixture_date(&fixture.date, &adjustment),
+                        )
+                        .set(Fixture::UPDATED_ON, js::date::now_iso()),
+                )?;
+            }
+            Ok(CountResult {
+                count: fixtures.len(),
+            })
+        })
+        .await
 }
 
 async fn generate(payload: GeneratePayload, ctx: Ctx) -> AppResult<()> {
     let (user, _) = ctx.require_access().await?;
-    let db = ctx.db();
-    let season = SEASON
-        .get_one(db, Season::ID.eq(&payload.season_id))
-        .await?;
-    let teams = TEAM
-        .get_many(db, Team::SEASON_ID.eq(&season.id), Query::new())
-        .await?;
-    let divisions: Vec<Option<f64>> = teams.iter().map(|team| team.division).collect();
-    assert_teams_can_be_scheduled(&divisions, payload.slots.len())?;
-    let existing_fixtures = FIXTURE
-        .get_many(
-            db,
-            Fixture::SEASON_ID.eq(&season.id),
-            Query::new().sort([Fixture::DATE.asc()]),
-        )
-        .await?;
-    let new_fixtures = plan_fixture_rounds(&RoundPlanInput {
-        season_id: &season.id,
-        user_id: &user.id,
-        starting_date: &payload.starting_date,
-        round_count: payload.round_count as usize,
-        slots: &payload.slots,
-        teams: &teams,
-        existing_fixtures: &existing_fixtures,
-    })?;
-    if !new_fixtures.is_empty() {
-        FIXTURE.create_many(db, new_fixtures).await?;
-    }
-    Ok(())
+    ctx.db()
+        .transaction(move |c| {
+            let season = SEASON.tx(c).get_one(&Season::ID.eq(&payload.season_id))?;
+            let teams = TEAM
+                .tx(c)
+                .get_many(&Team::SEASON_ID.eq(&season.id), &Query::new())?;
+            let divisions: Vec<Option<f64>> = teams.iter().map(|team| team.division).collect();
+            assert_teams_can_be_scheduled(&divisions, payload.slots.len())?;
+            let existing_fixtures = FIXTURE.tx(c).get_many(
+                &Fixture::SEASON_ID.eq(&season.id),
+                &Query::new().sort([Fixture::DATE.asc()]),
+            )?;
+            let new_fixtures = plan_fixture_rounds(&RoundPlanInput {
+                season_id: &season.id,
+                user_id: &user.id,
+                starting_date: &payload.starting_date,
+                round_count: payload.round_count as usize,
+                slots: &payload.slots,
+                teams: &teams,
+                existing_fixtures: &existing_fixtures,
+            })?;
+            if !new_fixtures.is_empty() {
+                FIXTURE.tx(c).create_many(&new_fixtures)?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 /// The Fixture endpoints.

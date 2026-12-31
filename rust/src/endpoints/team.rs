@@ -1,9 +1,10 @@
 //! Port of `server/src/endpoints/Team.ts` — endpoints for
 //! `shared/src/endpoints/TeamDef.ts` (`crate::shared::contract::team`).
 
-use crate::auth::require::require_team;
+use crate::auth::require::{recheck_user, require_team_tx};
 use crate::db::Patch;
 use crate::http::endpoint::{Ctx, Endpoint};
+use crate::services::memberships::take_season_memberships;
 use crate::shared::contract::team::{
     TEAM_CREATE, TEAM_CURRENT_CREATE, TEAM_CURRENT_UPDATE, TEAM_DELETE, TEAM_UPDATE,
 };
@@ -45,70 +46,62 @@ fn take_team_id(payload: &mut Map<String, Value>) -> String {
 }
 
 async fn current_create(payload: Map<String, Value>, ctx: Ctx) -> AppResult<CurrentCreateResult> {
-    let (user, _) = ctx.require_access().await?;
-    let db = ctx.db();
-    let season = SEASON
-        .get_one(db, Season::ID.eq(string_field(&payload, "seasonId")))
-        .await?;
-    if !season.sign_up_open {
-        return Err(bad_request_error(
-            "Season is not currently open for new team sign ups.",
-            ErrorOptions::code("team.signup_closed"),
-        ));
-    }
-    let existing = MEMBER
-        .count(
-            db,
-            Member::USER_ID
-                .eq(&user.id)
-                .and_also(Member::SEASON_ID.eq(&season.id)),
-        )
-        .await?;
-    if existing > 0 {
-        return Err(conflict_error(
-            "User is already a member of another team.",
-            ErrorOptions::code("member.already_on_other_team"),
-        ));
-    }
-    let team = TEAM.create_one(db, payload).await?;
-    let member = MEMBER
-        .create_one(
-            db,
-            json!({
+    let (user, session) = ctx.require_access().await?;
+    ctx.db()
+        .transaction(move |c| {
+            let user = recheck_user(c, &user, &session)?;
+            let season = SEASON
+                .tx(c)
+                .get_one(&Season::ID.eq(string_field(&payload, "seasonId")))?;
+            if !season.sign_up_open {
+                return Err(bad_request_error(
+                    "Season is not currently open for new team sign ups.",
+                    ErrorOptions::code("team.signup_closed"),
+                ));
+            }
+            if !take_season_memberships(c, &user.id, &season.id)?.is_empty() {
+                return Err(conflict_error(
+                    "User is already a member of another team.",
+                    ErrorOptions::code("member.already_on_other_team"),
+                ));
+            }
+            let team = TEAM.tx(c).create_one(payload)?;
+            let member = MEMBER.tx(c).create_one(json!({
                 "userId": user.id,
                 "seasonId": team.season_id,
                 "teamId": team.id,
                 "captain": true,
                 "pending": false,
-            }),
-        )
-        .await?;
-    USER.update_one(
-        db,
-        User::ID.eq(&user.id),
-        Patch::new().set(User::LAST_SEASON_ID, season.id),
-    )
-    .await?;
-    Ok(CurrentCreateResult { team, member })
+            }))?;
+            USER.tx(c).update_one(
+                &User::ID.eq(&user.id),
+                &Patch::new().set(User::LAST_SEASON_ID, season.id),
+            )?;
+            Ok(CurrentCreateResult { team, member })
+        })
+        .await
 }
 
 async fn current_update(mut payload: Map<String, Value>, ctx: Ctx) -> AppResult<Team> {
-    let (user, _) = ctx.require_access().await?;
+    let (user, session) = ctx.require_access().await?;
     let team_id = take_team_id(&mut payload);
-    // require_team only matches confirmed members, so pending requests fail here
-    let (team, member) = require_team(ctx.db(), &user.id, &team_id).await?;
-    if member.captain != Some(true) {
-        return Err(forbidden_error(
-            "Only the team captain can update team information.",
-            ErrorOptions::code("team.captain_required"),
-        ));
-    }
-    TEAM.update_one(
-        ctx.db(),
-        Team::ID.eq(&team.id),
-        Patch::from_object(payload).set(Team::UPDATED_ON, crate::js::date::now_iso()),
-    )
-    .await
+    ctx.db()
+        .transaction(move |c| {
+            let user = recheck_user(c, &user, &session)?;
+            // only matches confirmed members, so pending requests fail here
+            let (team, member) = require_team_tx(c, &user.id, &team_id)?;
+            if member.captain != Some(true) {
+                return Err(forbidden_error(
+                    "Only the team captain can update team information.",
+                    ErrorOptions::code("team.captain_required"),
+                ));
+            }
+            TEAM.tx(c).update_one(
+                &Team::ID.eq(&team.id),
+                &Patch::from_object(payload).set(Team::UPDATED_ON, crate::js::date::now_iso()),
+            )
+        })
+        .await
 }
 
 async fn create(payload: Map<String, Value>, ctx: Ctx) -> AppResult<Team> {
@@ -133,12 +126,15 @@ async fn update(mut payload: Map<String, Value>, ctx: Ctx) -> AppResult<Team> {
 
 async fn delete(payload: TeamIdPayload, ctx: Ctx) -> AppResult<()> {
     ctx.require_access().await?;
-    MEMBER
-        .delete_many(ctx.db(), Member::TEAM_ID.eq(&payload.team_id))
-        .await?;
-    TEAM.delete_one(ctx.db(), Team::ID.eq(&payload.team_id))
-        .await?;
-    Ok(())
+    ctx.db()
+        .transaction(move |c| {
+            MEMBER
+                .tx(c)
+                .delete_many(&Member::TEAM_ID.eq(&payload.team_id))?;
+            TEAM.tx(c).delete_one(&Team::ID.eq(&payload.team_id))?;
+            Ok(())
+        })
+        .await
 }
 
 /// The Team endpoints.

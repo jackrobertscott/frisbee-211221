@@ -151,7 +151,18 @@ async fn delete_all_mock_data(ctx: Ctx) -> AppResult<()> {
                 .into_iter()
                 .map(|team| team.id)
                 .collect();
-            MEMBER.tx(c).delete_many(&Member::IS_MOCK.eq(true))?;
+            let mock_user_ids: Vec<String> = USER
+                .tx(c)
+                .get_many(&User::IS_MOCK.eq(true), &crate::db::Query::new())?
+                .into_iter()
+                .map(|user| user.id)
+                .collect();
+            // real players may have joined mock teams, and mock users real ones
+            MEMBER.tx(c).delete_many(&Filter::or([
+                Member::IS_MOCK.eq(true),
+                Member::TEAM_ID.is_in(mock_team_ids.clone()),
+                Member::USER_ID.is_in(mock_user_ids),
+            ]))?;
             TEAM.tx(c).delete_many(&Team::IS_MOCK.eq(true))?;
             USER.tx(c).delete_many(&User::IS_MOCK.eq(true))?;
             REPORT.tx(c).delete_many(&Filter::or([

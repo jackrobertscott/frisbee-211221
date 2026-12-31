@@ -18,7 +18,7 @@ use crate::shared::contract::user::{
     USER_EMAIL_REMOVE, USER_EMAIL_VERIFIED_SET, USER_LIST, USER_MERGE, USER_TOGGLE_ADMIN,
     USER_UPDATE, UserListSortKey,
 };
-use crate::shared::errors::{AppResult, ErrorOptions, bad_request_error, conflict_error};
+use crate::shared::errors::{AppResult, ErrorOptions, bad_request_error};
 use crate::shared::schemas::{AttemptKind, User, UserSafe};
 use crate::shared::utils::endpoint_def::SortDirection;
 use crate::tables::USER;
@@ -147,7 +147,7 @@ async fn current_email_verify(payload: EmailCodePayload, ctx: Ctx) -> AppResult<
         "Verify Email",
     )
     .await?;
-    let next = user_email::verify(&ctx.state, &user, &email).await?;
+    let next = user_email::verify(&ctx.state, &user, &email, None).await?;
     attempt_limit::reset(ctx.db(), AttemptKind::Verify, &email, &ip).await?;
     Ok(select_safe_user_fields(&next))
 }
@@ -279,10 +279,7 @@ async fn create(body: Value, ctx: Ctx) -> AppResult<UserSafe> {
         .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_default();
     if user_email::maybe_user(ctx.db(), &email).await?.is_some() {
-        return Err(conflict_error(
-            format!("User already exists with email \"{email}\"."),
-            ErrorOptions::code("user.email_exists"),
-        ));
+        return Err(user_email::already_exists(&email));
     }
     let emails = [user_email::create(
         &ctx.config().jwt_secret,
@@ -291,7 +288,7 @@ async fn create(body: Value, ctx: Ctx) -> AppResult<UserSafe> {
         None,
     )?];
     body.insert("emails".into(), serde_json::to_value(emails)?);
-    let user = USER.create_one(ctx.db(), Value::Object(body)).await?;
+    let user = user_email::create_user(ctx.db(), email, Value::Object(body)).await?;
     Ok(select_safe_user_fields(&user))
 }
 

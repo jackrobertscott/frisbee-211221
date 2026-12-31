@@ -901,3 +901,39 @@ mod fixture_generate {
         expect_rounds_valid(&fixtures[1..], &divisions);
     }
 }
+
+#[tokio::test]
+async fn adjusting_dates_rejects_a_reference_fixture_from_another_season() {
+    let server = TestServer::start().await;
+    let admin = admin(&server).await;
+    let (season, _) = season_with_divisions(&server, &admin, &[2]).await;
+    let (other, _) = season_with_divisions(&server, &admin, &[2]).await;
+    let reference = FIXTURE
+        .create_one(
+            server.db(),
+            json!({
+                "seasonId": other["id"],
+                "userId": admin.user_id,
+                "title": "Round 1",
+                "date": "2026-01-01T00:00:00.000Z",
+                "games": [],
+            }),
+        )
+        .await
+        .unwrap();
+    let response = server
+        .post_as(
+            "/FixtureAdjustMultiple",
+            json!({
+                "seasonId": season["id"],
+                "referenceFixtureId": reference.id,
+                "amount": 1,
+                "unit": "day",
+                "direction": "forward",
+            }),
+            &admin.token,
+        )
+        .await;
+    assert_eq!(response.status, 404);
+    assert_eq!(response.body["errorCode"], "db.record_not_found");
+}

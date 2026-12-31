@@ -1,7 +1,7 @@
 //! Port of `server/src/endpoints/Report.ts` — endpoints for
 //! `shared/src/endpoints/ReportDef.ts` (`crate::shared::contract::report`).
 
-use crate::auth::require::require_team;
+use crate::auth::require::{recheck_user, require_team_tx};
 use crate::db::{Patch, Query};
 use crate::http::endpoint::{Ctx, Endpoint};
 use crate::js;
@@ -97,64 +97,60 @@ fn fixture_has_matchup(fixture: &Fixture, team_id: &str, team_against_id: &str) 
 }
 
 async fn create(mut body: Map<String, Value>, ctx: Ctx) -> AppResult<Report> {
-    let (user, _) = ctx.require_access().await?;
-    let db = ctx.db();
-    let team_id = string_field(&body, "teamId").unwrap_or_default();
-    let team = if user.admin == Some(true) {
-        TEAM.get_one(db, Team::ID.eq(&team_id)).await?
-    } else {
-        require_team(db, &user.id, &team_id).await?.0
-    };
-    let fixture = FIXTURE
-        .get_one(
-            db,
-            Fixture::ID.eq(string_field(&body, "fixtureId").unwrap_or_default()),
-        )
-        .await?;
-    let season = SEASON
-        .get_one(db, Season::ID.eq(&fixture.season_id))
-        .await?;
-    let team_against = TEAM
-        .get_one(
-            db,
-            Team::ID.eq(string_field(&body, "teamAgainstId").unwrap_or_default()),
-        )
-        .await?;
-    let mvps = sanitize_report_mvps(db, &season, &mvp_fields(&body)).await?;
-    for (key, value) in mvp_values(&mvps) {
-        match value {
-            Some(user_id) => body.insert(key.into(), Value::String(user_id)),
-            None => body.remove(key),
-        };
-    }
-    assert_official_spirit_comment(season.use_official_scoring, &official_spirit_fields(&body))?;
-    let duplicates = REPORT
-        .count(
-            db,
-            Report::FIXTURE_ID
-                .eq(&fixture.id)
-                .and_also(Report::TEAM_ID.eq(&team.id))
-                .and_also(Report::TEAM_AGAINST_ID.eq(&team_against.id)),
-        )
-        .await?;
-    if duplicates > 0 {
-        return Err(conflict_error(
-            format!(
-                "Report already submitted by {} for {}.",
-                team.name, fixture.title
-            ),
-            ErrorOptions::code("report.already_submitted"),
-        ));
-    }
-    if !fixture_has_matchup(&fixture, &team.id, &team_against.id) {
-        return Err(bad_request_error(
-            "Failed to find the opposition team. Your team is may not be playing in this fixture.",
-            ErrorOptions::code("report.matchup_invalid"),
-        ));
-    }
-    body.insert("userId".into(), Value::String(user.id));
-    body.insert("teamAgainstId".into(), Value::String(team_against.id));
-    REPORT.create_one(db, body).await
+    let (user, session) = ctx.require_access().await?;
+    ctx.db()
+        .transaction(move |c| {
+            let user = recheck_user(c, &user, &session)?;
+            let team_id = string_field(&body, "teamId").unwrap_or_default();
+            let team = if user.admin == Some(true) {
+                TEAM.tx(c).get_one(&Team::ID.eq(&team_id))?
+            } else {
+                require_team_tx(c, &user.id, &team_id)?.0
+            };
+            let fixture = FIXTURE
+                .tx(c)
+                .get_one(&Fixture::ID.eq(string_field(&body, "fixtureId").unwrap_or_default()))?;
+            let season = SEASON.tx(c).get_one(&Season::ID.eq(&fixture.season_id))?;
+            let team_against = TEAM
+                .tx(c)
+                .get_one(&Team::ID.eq(string_field(&body, "teamAgainstId").unwrap_or_default()))?;
+            let mvps = sanitize_report_mvps(c, &season, &mvp_fields(&body))?;
+            for (key, value) in mvp_values(&mvps) {
+                match value {
+                    Some(user_id) => body.insert(key.into(), Value::String(user_id)),
+                    None => body.remove(key),
+                };
+            }
+            assert_official_spirit_comment(
+                season.use_official_scoring,
+                &official_spirit_fields(&body),
+            )?;
+            let duplicates = REPORT.tx(c).count(
+                &Report::FIXTURE_ID
+                    .eq(&fixture.id)
+                    .and_also(Report::TEAM_ID.eq(&team.id))
+                    .and_also(Report::TEAM_AGAINST_ID.eq(&team_against.id)),
+            )?;
+            if duplicates > 0 {
+                return Err(conflict_error(
+                    format!(
+                        "Report already submitted by {} for {}.",
+                        team.name, fixture.title
+                    ),
+                    ErrorOptions::code("report.already_submitted"),
+                ));
+            }
+            if !fixture_has_matchup(&fixture, &team.id, &team_against.id) {
+                return Err(bad_request_error(
+                    "Failed to find the opposition team. Your team is may not be playing in this fixture.",
+                    ErrorOptions::code("report.matchup_invalid"),
+                ));
+            }
+            body.insert("userId".into(), Value::String(user.id));
+            body.insert("teamAgainstId".into(), Value::String(team_against.id));
+            REPORT.tx(c).create_one(body)
+        })
+        .await
 }
 
 /// An MVP pick in an update: omitted keeps the stored pick, `null` clears it.
@@ -168,48 +164,44 @@ fn pick(body: &mut Map<String, Value>, key: &str, stored: &Option<String>) -> Op
 
 async fn update(mut body: Map<String, Value>, ctx: Ctx) -> AppResult<Report> {
     ctx.require_access().await?;
-    let db = ctx.db();
     let report_id = match body.remove("reportId") {
         Some(Value::String(id)) => id,
         _ => String::new(),
     };
-    let report = REPORT.get_one(db, Report::ID.eq(&report_id)).await?;
-    let fixture = FIXTURE
-        .get_one(db, Fixture::ID.eq(&report.fixture_id))
-        .await?;
-    let season = SEASON
-        .get_one(db, Season::ID.eq(&fixture.season_id))
-        .await?;
-    let picks = SeasonMvpFields {
-        mvp_male: pick(&mut body, "mvpMale", &report.mvp_male),
-        mvp_female: pick(&mut body, "mvpFemale", &report.mvp_female),
-        mvp_male2: pick(&mut body, "mvpMale2", &report.mvp_male2),
-        mvp_female2: pick(&mut body, "mvpFemale2", &report.mvp_female2),
-    };
-    let mvps = sanitize_report_mvps(db, &season, &picks).await?;
-    // spirit parts left out of the update keep their stored values
-    let mut merged = match serde_json::to_value(&report)? {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
-    merged.extend(body.clone());
-    assert_official_spirit_comment(
-        season.use_official_scoring,
-        &official_spirit_fields(&merged),
-    )?;
-    let mut patch = Patch::from_object(body);
-    for (key, value) in mvp_values(&mvps) {
-        patch = match value {
-            Some(user_id) => patch.set_field(key, Value::String(user_id)),
-            None => patch.unset_field(key),
-        };
-    }
-    REPORT
-        .update_one(
-            db,
-            Report::ID.eq(&report_id),
-            patch.set(Report::UPDATED_ON, js::date::now_iso()),
-        )
+    ctx.db()
+        .transaction(move |c| {
+            let report = REPORT.tx(c).get_one(&Report::ID.eq(&report_id))?;
+            let fixture = FIXTURE.tx(c).get_one(&Fixture::ID.eq(&report.fixture_id))?;
+            let season = SEASON.tx(c).get_one(&Season::ID.eq(&fixture.season_id))?;
+            let picks = SeasonMvpFields {
+                mvp_male: pick(&mut body, "mvpMale", &report.mvp_male),
+                mvp_female: pick(&mut body, "mvpFemale", &report.mvp_female),
+                mvp_male2: pick(&mut body, "mvpMale2", &report.mvp_male2),
+                mvp_female2: pick(&mut body, "mvpFemale2", &report.mvp_female2),
+            };
+            let mvps = sanitize_report_mvps(c, &season, &picks)?;
+            // spirit parts left out of the update keep their stored values
+            let mut merged = match serde_json::to_value(&report)? {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            };
+            merged.extend(body.clone());
+            assert_official_spirit_comment(
+                season.use_official_scoring,
+                &official_spirit_fields(&merged),
+            )?;
+            let mut patch = Patch::from_object(body);
+            for (key, value) in mvp_values(&mvps) {
+                patch = match value {
+                    Some(user_id) => patch.set_field(key, Value::String(user_id)),
+                    None => patch.unset_field(key),
+                };
+            }
+            REPORT.tx(c).update_one(
+                &Report::ID.eq(&report_id),
+                &patch.set(Report::UPDATED_ON, js::date::now_iso()),
+            )
+        })
         .await
 }
 

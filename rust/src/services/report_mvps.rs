@@ -2,13 +2,14 @@
 //! slots the season does not use and for players whose gender matching does
 //! not fit the slot.
 
-use crate::db::{Db, Query};
+use crate::db::Query;
 use crate::shared::errors::AppResult;
 use crate::shared::schemas::{GenderMatching, Season, User};
 use crate::shared::utils::season_gender_division::{
     MvpGenderSlot, SeasonMvpFields, is_user_eligible_for_mvp_slot, sanitize_season_mvp_fields,
 };
 use crate::tables::USER;
+use rusqlite::Connection;
 use std::collections::HashMap;
 
 /// `collectMvpUserIds(fields)`: the non-empty user ids referenced by the MVP fields.
@@ -48,8 +49,8 @@ pub fn drop_ineligible_mvps(
 
 /// `sanitizeReportMvps(season, body)`: clears MVP slots the season does not
 /// use, then any pick whose user is ineligible for that slot.
-pub async fn sanitize_report_mvps(
-    db: &Db,
+pub fn sanitize_report_mvps(
+    c: &Connection,
     season: &Season,
     body: &SeasonMvpFields,
 ) -> AppResult<SeasonMvpFields> {
@@ -59,8 +60,8 @@ pub async fn sanitize_report_mvps(
         return Ok(fields);
     }
     let users = USER
-        .get_many(db, User::ID.is_in(user_ids), Query::new())
-        .await?;
+        .tx(c)
+        .get_many(&User::ID.is_in(user_ids), &Query::new())?;
     let users_by_id = users
         .into_iter()
         .map(|user| (user.id, user.gender_matching))

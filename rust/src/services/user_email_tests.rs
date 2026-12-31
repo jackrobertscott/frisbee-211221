@@ -358,3 +358,44 @@ mod user_email_remove {
         );
     }
 }
+
+mod user_email_stale_user {
+    use super::*;
+
+    #[tokio::test]
+    async fn edits_keep_changes_made_since_the_user_was_read() {
+        let app = TestApp::new(vec![]);
+        let user = create_user(
+            &app,
+            vec![with(email(&app, "one@example.com"), |e| e.primary = true)],
+        )
+        .await;
+        add(&app.state, &user, "two@example.com").await.unwrap();
+        // `user` was read before two@example.com was added
+        let next = add(&app.state, &user, "three@example.com").await.unwrap();
+        let values: Vec<&str> = next.emails.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(
+            values,
+            ["one@example.com", "two@example.com", "three@example.com"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_code_verifies_only_once() {
+        let app = TestApp::new(vec![]);
+        let user = create_user(
+            &app,
+            vec![with(email(&app, "once@example.com"), |e| e.primary = true)],
+        )
+        .await;
+        verify(&app.state, &user, "once@example.com", None)
+            .await
+            .unwrap();
+        let error = verify(&app.state, &user, "once@example.com", Some("hashed".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code, "user.code_invalid");
+        let stored = USER.get_one(app.db(), User::ID.eq(&user.id)).await.unwrap();
+        assert_eq!(stored.password, None);
+    }
+}

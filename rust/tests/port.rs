@@ -872,6 +872,9 @@ mod mock_data {
             .unwrap();
         let real_report: Report = REPORT.create_one(db, report(&real_team_id)).await.unwrap();
 
+        // a real player on a mock team, whose membership must go with it
+        add_member(&server, &admin, &mock_teams[0].id, NewMember::default()).await;
+
         let deleted = server
             .call(
                 "/PortDeleteAllMockData",
@@ -883,6 +886,13 @@ mod mock_data {
         assert_eq!(TEAM.count(db, Team::IS_MOCK.eq(true)).await.unwrap(), 0);
         assert_eq!(USER.count(db, User::IS_MOCK.eq(true)).await.unwrap(), 0);
         assert_eq!(MEMBER.count(db, Member::IS_MOCK.eq(true)).await.unwrap(), 0);
+        assert_eq!(
+            MEMBER
+                .count(db, Member::TEAM_ID.eq(&mock_teams[0].id))
+                .await
+                .unwrap(),
+            0
+        );
         assert!(
             REPORT
                 .maybe_one(db, Report::ID.eq(&mock_report.id))
