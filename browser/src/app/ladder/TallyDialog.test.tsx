@@ -106,6 +106,25 @@ describe('TallyDialog', () => {
     ])
   })
 
+  it('keeps a recorded score of 0 when a report disagrees', async () => {
+    const {red, blue, fixture, report} = setup()
+    const played = {
+      ...fixture,
+      games: [{...fixture.games[0], team1Score: 15, team2Score: 0}],
+    }
+    mockServer({
+      '/FeatureFixtureTallyLoad': () => ({
+        fixture: played,
+        teams: [red, blue],
+        reports: [report(red.id, blue.id, 15, 3)],
+      }),
+    })
+    renderScreen(<TallyDialog fixture={played} onClose={vi.fn()} onSaved={vi.fn()} />, {
+      auth: makeAuth({user: {admin: true}}),
+    })
+    expect(await screen.findByRole('spinbutton', {name: 'Blue Bolts score'})).toHaveValue('0')
+  })
+
   it('celebrates when every team reported and handles fixtures without games', async () => {
     const {red, blue, fixture, report} = setup()
     const oneGame = {...fixture, games: [fixture.games[0]]}

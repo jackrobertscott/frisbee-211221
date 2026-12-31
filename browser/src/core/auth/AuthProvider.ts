@@ -49,7 +49,9 @@ export const AuthProvider: FC<{children: ReactNode}> = ({children}) => {
       login: (data) => currentSet(digestAuthPayload(data)),
       logout: () => {
         currentSet(undefined)
-        $SecurityLogout.fetch(undefined, current?.token)
+        $SecurityLogout
+          .fetch(undefined, current?.token)
+          .catch(() => undefined)
         window.location.href = '/'
       },
       invalidate,

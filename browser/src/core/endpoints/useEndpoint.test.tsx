@@ -154,10 +154,11 @@ describe('useEndpoint errors', () => {
     expect(toastError).toHaveBeenCalledWith('Email is temporarily unavailable.')
   })
 
-  it('clears stale stored auth and reloads home when a stored record is gone', async () => {
+  it('reloads onto the current season when the selected one was deleted', async () => {
     const replace = vi.fn()
     vi.stubGlobal('location', {...window.location, replace})
-    storage.set(AUTH_STORAGE_KEY, makeAuth())
+    const member = makeAuth()
+    storage.set(AUTH_STORAGE_KEY, member)
     storage.set(SEASON_STORAGE_KEY, makeSeason())
     mockServer({
       '/SeasonList': () => {
@@ -165,27 +166,65 @@ describe('useEndpoint errors', () => {
           notFoundError('Season missing.', {errorCode: 'db.record_not_found'}),
         )
       },
+      '/SecurityCurrent': () => ({season: makeSeason()}),
     })
-    const {result} = renderEndpoint($SeasonList)
+    const {result} = renderEndpoint($SeasonList, member)
     await rejection(result.current.fetch({}))
-    expect(storage.has(AUTH_STORAGE_KEY)).toBe(false)
+    await waitFor(() => expect(replace).toHaveBeenCalledWith('/'))
     expect(storage.has(SEASON_STORAGE_KEY)).toBe(false)
-    expect(replace).toHaveBeenCalledWith('/')
+    expect(storage.has(AUTH_STORAGE_KEY)).toBe(true)
   })
 
-  it('does not reload when a record is missing but nothing was stored', async () => {
+  it('reloads when the only season has been deleted', async () => {
     const replace = vi.fn()
     vi.stubGlobal('location', {...window.location, replace})
+    storage.set(SEASON_STORAGE_KEY, makeSeason())
     mockServer({
       '/SeasonList': () => {
         throw serverAppError(
-          notFoundError('Gone.', {errorCode: 'db.record_not_found'}),
+          notFoundError('Season missing.', {errorCode: 'db.record_not_found'}),
+        )
+      },
+      '/SecurityCurrent': () => {
+        throw serverAppError(
+          notFoundError('No season is available.', {
+            errorCode: 'season.not_found',
+          }),
         )
       },
     })
-    const {result} = renderEndpoint($SeasonList)
+    const {result} = renderEndpoint($SeasonList, makeAuth())
     await rejection(result.current.fetch({}))
+    await waitFor(() => expect(replace).toHaveBeenCalledWith('/'))
+    expect(storage.has(SEASON_STORAGE_KEY)).toBe(false)
+  })
+
+  it('stays signed in and on the page when some other record is gone', async () => {
+    const replace = vi.fn()
+    vi.stubGlobal('location', {...window.location, replace})
+    const member = makeAuth()
+    storage.set(AUTH_STORAGE_KEY, member)
+    const server = mockServer({
+      '/SeasonList': () => {
+        throw serverAppError(
+          notFoundError('Fixture gone.', {errorCode: 'db.record_not_found'}),
+        )
+      },
+    })
+    const {result, context} = renderEndpoint($SeasonList, member)
+    storage.set(SEASON_STORAGE_KEY, context.season)
+    server.on('/SecurityCurrent', () => ({season: context.season}))
+    await rejection(result.current.fetch({}))
+    await waitFor(() =>
+      expect(server.payloads('/SecurityCurrent')).toEqual([
+        {seasonId: context.season?.id},
+      ]),
+    )
+    await new Promise((r) => setTimeout(r))
     expect(replace).not.toHaveBeenCalled()
+    expect(storage.has(AUTH_STORAGE_KEY)).toBe(true)
+    expect(storage.has(SEASON_STORAGE_KEY)).toBe(true)
+    expect(toastError).toHaveBeenCalledTimes(1)
   })
 })
 

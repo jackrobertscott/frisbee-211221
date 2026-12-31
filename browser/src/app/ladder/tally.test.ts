@@ -104,6 +104,17 @@ describe('byLadder', () => {
   })
 })
 
+describe('byLadder with close ratios', () => {
+  it('ranks ratios that round to the same value by their exact value', () => {
+    const tally = tallyChart([
+      fixture([game('b', 1000, 'x', 501), game('a', 1000, 'y', 500)]),
+    ])
+    expect(tally.a?.ratio).toBe(tally.b?.ratio)
+    const order = ['b', 'a'].map(team).sort(byLadder(tally)).map((t) => t.id)
+    expect(order).toEqual(['a', 'b'])
+  })
+})
+
 describe('scoreDistribution', () => {
   it('counts each non-zero score from 1 to the max', () => {
     expect(

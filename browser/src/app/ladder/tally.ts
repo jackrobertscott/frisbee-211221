@@ -82,13 +82,19 @@ export const formatRatioPercent = (ratio: number | undefined) => {
   return `${Math.round(ratio * 100)}%`
 }
 
-/** Points desc, then ratio desc (the legacy ladder order). */
+/** Unrounded for/against, so teams whose ratios only round to the same value still rank apart. */
+const exactRatio = (chart: TTallyChart | undefined) => {
+  if (!chart?.for) return 0
+  return chart.for / chart.against
+}
+
+/** Points desc, then ratio desc. */
 export const byLadder = (tally: TTally) => (a: TTeam, b: TTeam) => {
   const pa = tally[a.id]?.points ?? 0
   const pb = tally[b.id]?.points ?? 0
   if (pa !== pb) return pb - pa
-  const ra = tally[a.id]?.ratio ?? 0
-  const rb = tally[b.id]?.ratio ?? 0
+  const ra = exactRatio(tally[a.id])
+  const rb = exactRatio(tally[b.id])
   return ra === rb ? 0 : ra < rb ? 1 : -1
 }
 

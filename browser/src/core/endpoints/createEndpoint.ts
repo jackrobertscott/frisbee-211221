@@ -32,19 +32,20 @@ export function createEndpoint<
   path: string
   access?: TAuthPoint
   multipart?: false | undefined
+  keepalive?: boolean
   payload?: I
   result?: O
 }): TEndpoint<I, O, false>
 
-export function createEndpoint<O extends TypeIoAll | undefined = undefined>(
-  options: {
-    path: string
-    access?: TAuthPoint
-    multipart: true
-    payload?: undefined
-    result?: O
-  },
-): TEndpoint<undefined, O, true>
+export function createEndpoint<
+  O extends TypeIoAll | undefined = undefined,
+>(options: {
+  path: string
+  access?: TAuthPoint
+  multipart: true
+  payload?: undefined
+  result?: O
+}): TEndpoint<undefined, O, true>
 
 export function createEndpoint<
   I extends TypeIoAll | undefined = undefined,
@@ -54,6 +55,7 @@ export function createEndpoint<
   access?: TAuthPoint
   multipart?: boolean
   payload?: I
+  keepalive?: boolean
   result?: O
 }): TEndpoint<I, O, boolean> {
   return {
@@ -61,7 +63,7 @@ export function createEndpoint<
     async fetch(payload, token) {
       if (options.multipart)
         return request.multipart(options.path, payload as FormData, token)
-      return request.send(options.path, payload, token)
+      return request.send(options.path, payload, token, options.keepalive)
     },
   } as TEndpoint<I, O, boolean>
 }
