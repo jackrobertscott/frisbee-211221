@@ -100,6 +100,61 @@ describe('AuthProvider start up', () => {
     expect(storage.get<TAuth>(AUTH_STORAGE_KEY)?.token).toBe(fresh.token)
   })
 
+  it('opens straight away on a repeat visit, then takes the latest', async () => {
+    const season = makeSeason({name: 'Winter'})
+    storage.set(SEASON_STORAGE_KEY, season)
+    storage.set(AUTH_STORAGE_KEY, makeAuth())
+    let respond: () => void = () => undefined
+    serve(
+      () =>
+        new Promise(
+          (r) => (respond = () => r({season: {...season, name: 'Renamed'}})),
+        ),
+    )
+    const {auth} = renderProvider()
+    expect(auth().loaded).toBe(true)
+    expect(auth().season?.name).toBe('Winter')
+    expect(auth().current).toBeDefined()
+    await act(async () => respond())
+    await waitFor(() => expect(auth().season?.name).toBe('Renamed'))
+    // the session had ended on the server
+    expect(auth().current).toBeUndefined()
+  })
+
+  it('makes admins wait for the latest season', async () => {
+    const stored = makeAuth({user: {admin: true}})
+    const season = makeSeason()
+    storage.set(SEASON_STORAGE_KEY, season)
+    storage.set(AUTH_STORAGE_KEY, stored)
+    serve(() => ({season, auth: toPayload(stored)}))
+    const {auth} = renderProvider()
+    expect(auth().loaded).toBe(false)
+    await waitFor(() => expect(auth().loaded).toBe(true))
+  })
+
+  it('keeps changes made while the latest was loading', async () => {
+    const season = makeSeason()
+    const stored = makeAuth()
+    storage.set(SEASON_STORAGE_KEY, season)
+    storage.set(AUTH_STORAGE_KEY, stored)
+    let respond: () => void = () => undefined
+    serve(
+      () =>
+        new Promise(
+          (r) => (respond = () => r({season, auth: toPayload(stored)})),
+        ),
+    )
+    const {auth} = renderProvider()
+    act(() => auth().userSet({...stored.user, firstName: 'Renamed'}))
+    await waitFor(() => expect(respond).not.toBeUndefined())
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20))
+      respond()
+      await new Promise((r) => setTimeout(r, 20))
+    })
+    expect(auth().current?.user.firstName).toBe('Renamed')
+  })
+
   it('signs out when the server no longer recognises the token', async () => {
     storage.set(AUTH_STORAGE_KEY, makeAuth())
     serve(() => ({season: makeSeason()}))

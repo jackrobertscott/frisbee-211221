@@ -1,7 +1,5 @@
 import '@fontsource-variable/geist'
 import '@fontsource-variable/geist-mono'
-import 'promise-polyfill/src/polyfill'
-import 'whatwg-fetch'
 import '@ui'
 import {StrictMode} from 'react'
 import {createRoot} from 'react-dom/client'

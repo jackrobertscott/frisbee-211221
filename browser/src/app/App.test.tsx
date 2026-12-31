@@ -47,20 +47,20 @@ describe('App', () => {
     expect(await screen.findByRole('heading', {name: 'Welcome'})).toBeInTheDocument()
   })
 
-  it('asks signed in players to come back when no season is ready', () => {
+  it('asks signed in players to come back when no season is ready', async () => {
     mockServer()
     renderApp(<App />, {shell: false, auth: makeAuth(), context: {season: undefined}})
-    expect(screen.getByText('Season not ready')).toBeInTheDocument()
+    expect(await screen.findByText('Season not ready')).toBeInTheDocument()
   })
 
-  it('lets admins start a season when none exists', () => {
+  it('lets admins start a season when none exists', async () => {
     mockServer()
     renderApp(<App />, {
       shell: false,
       auth: makeAuth({user: {admin: true}}),
       context: {season: undefined},
     })
-    expect(screen.getByText('Start a new season')).toBeInTheDocument()
+    expect(await screen.findByText('Start a new season')).toBeInTheDocument()
     expect(screen.getByRole('button', {name: 'Create season'})).toBeInTheDocument()
   })
 
