@@ -1,18 +1,28 @@
 import {Toaster} from '@ui'
+import {Suspense} from 'react'
 import {useAuth} from '../core/auth/useAuth'
+import {lazyPart} from '../core/lazyPart'
 import {Router} from '../core/router/Router'
 import {useRouter} from '../core/router/useRouter'
-import {AuthScreen} from './auth/AuthScreen'
 import {Dashboard} from './shell/Dashboard'
 import {FixtureShare} from './fixtures/FixtureShare'
-import {SeasonSetup} from './seasons/SeasonSetup'
 import {Loading} from './common/Loading'
 import {ShellProvider} from './shell/ShellProvider'
+
+const AuthScreen = lazyPart(
+  () => import('./auth/AuthScreen').then((m) => m.AuthScreen),
+  {preload: true},
+)
+const SeasonSetup = lazyPart(() =>
+  import('./seasons/SeasonSetup').then((m) => m.SeasonSetup),
+)
 
 export function App() {
   return (
     <>
-      <AppRoutes />
+      <Suspense fallback={<AppLoading />}>
+        <AppRoutes />
+      </Suspense>
       <Toaster position="top-center" />
     </>
   )
@@ -25,16 +35,19 @@ function AppRoutes() {
   return <AppGuard />
 }
 
+function AppLoading() {
+  return (
+    <div className="fr-app">
+      <Loading />
+    </div>
+  )
+}
+
 function AppGuard() {
   const auth = useAuth()
   const router = useRouter()
   const pathname = router.location?.pathname ?? ''
-  if (!auth.loaded)
-    return (
-      <div className="fr-app">
-        <Loading />
-      </div>
-    )
+  if (!auth.loaded) return <AppLoading />
   if (!auth.season && !auth.current) return <AuthScreen />
   return (
     <Router

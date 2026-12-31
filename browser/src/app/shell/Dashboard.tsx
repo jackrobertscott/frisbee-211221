@@ -33,7 +33,6 @@ import {
   Users,
 } from 'lucide-react'
 import {
-  lazy,
   type ReactNode,
   Suspense,
   useEffect,
@@ -47,46 +46,50 @@ import {useColorMode} from '../../core/colorMode'
 import {Router} from '../../core/router/Router'
 import {useEndpoint} from '../../core/endpoints/useEndpoint'
 import {$SeasonList} from '../../core/endpoints/Season'
-import {loadOrReload} from '../../core/loadOrReload'
+import {lazyPart, usePreload, WhenOpened} from '../../core/lazyPart'
 import {navigate} from '../../core/router/navigate'
 import {primaryEmail} from '../common/users'
-import {JoinTeamDialog} from '../teams/JoinTeamDialog'
-import {ReportDialog} from '../reports/ReportDialog'
-import {SettingsDialog} from '../settings/SettingsDialog'
 import {Logo} from './Logo'
 import {FixturesPage} from '../fixtures/FixturesPage'
 import {LadderPage} from '../ladder/LadderPage'
-import {TeamsPage} from '../teams/TeamsPage'
-import {SeasonCreateDialog} from '../seasons/SeasonCreateDialog'
 import {fullName} from '../common/format'
 import {Loading} from '../common/Loading'
 import {useShell} from './ShellProvider'
 
 /** Admin-only pages load on demand to keep the public bundle small. */
-const ReportsPage = lazy(() =>
-  loadOrReload(() => import('../reports/ReportsPage')).then((m) => ({
-    default: m.ReportsPage,
-  })),
+const ReportsPage = lazyPart(() =>
+  import('../reports/ReportsPage').then((m) => m.ReportsPage),
 )
-const SpiritPage = lazy(() =>
-  loadOrReload(() => import('../spirit/SpiritPage')).then((m) => ({
-    default: m.SpiritPage,
-  })),
+const SpiritPage = lazyPart(() =>
+  import('../spirit/SpiritPage').then((m) => m.SpiritPage),
 )
-const MvpPage = lazy(() =>
-  loadOrReload(() => import('../mvp/MvpPage')).then((m) => ({
-    default: m.MvpPage,
-  })),
+const MvpPage = lazyPart(() => import('../mvp/MvpPage').then((m) => m.MvpPage))
+const UsersPage = lazyPart(() =>
+  import('../users/UsersPage').then((m) => m.UsersPage),
 )
-const UsersPage = lazy(() =>
-  loadOrReload(() => import('../users/UsersPage')).then((m) => ({
-    default: m.UsersPage,
-  })),
+const PortPage = lazyPart(() =>
+  import('../port/PortPage').then((m) => m.PortPage),
 )
-const PortPage = lazy(() =>
-  loadOrReload(() => import('../port/PortPage')).then((m) => ({
-    default: m.PortPage,
-  })),
+const SeasonCreateDialog = lazyPart(() =>
+  import('../seasons/SeasonCreateDialog').then((m) => m.SeasonCreateDialog),
+)
+
+/** Parts anyone can open that the first screen doesn't need. */
+const TeamsPage = lazyPart(
+  () => import('../teams/TeamsPage').then((m) => m.TeamsPage),
+  {preload: true},
+)
+const JoinTeamDialog = lazyPart(
+  () => import('../teams/JoinTeamDialog').then((m) => m.JoinTeamDialog),
+  {preload: true},
+)
+const ReportDialog = lazyPart(
+  () => import('../reports/ReportDialog').then((m) => m.ReportDialog),
+  {preload: true},
+)
+const SettingsDialog = lazyPart(
+  () => import('../settings/SettingsDialog').then((m) => m.SettingsDialog),
+  {preload: true},
 )
 
 const MARLOW_SHOP_URL =
@@ -100,6 +103,7 @@ interface TPage {
 
 export function Dashboard() {
   const auth = useAuth()
+  usePreload()
   const pages: TPage[] = [
     {path: '/ladder', label: 'Ladder', render: () => <LadderPage />},
     {path: '/fixtures', label: 'Fixtures', render: () => <FixturesPage />},
@@ -208,6 +212,7 @@ function SectionNav({pages, current}: {pages: TPage[]; current: string}) {
         size="sm"
         leading={<Megaphone />}
         onClick={shell.reportScore}
+        loading={shell.reportWaiting}
         aria-label="Report score"
         className="fr-nav__report"
       >
@@ -472,34 +477,42 @@ function AppDialogs() {
   return (
     <>
       {auth.current && (
-        <ReportDialog
-          open={overlay?.kind === 'report'}
-          onOpenChange={onOpenChange}
-          onSubmitted={() => {
-            shell.close()
-            shell.invalidate()
-            toast.success('Score submitted successfully.')
-          }}
-        />
+        <WhenOpened open={overlay?.kind === 'report'}>
+          <ReportDialog
+            open={overlay?.kind === 'report'}
+            onOpenChange={onOpenChange}
+            onSubmitted={() => {
+              shell.close()
+              shell.invalidate()
+              toast.success('Score submitted successfully.')
+            }}
+          />
+        </WhenOpened>
       )}
       {auth.current && (
-        <SettingsDialog
-          open={overlay?.kind === 'settings'}
-          onOpenChange={onOpenChange}
-          initialTab={overlay?.kind === 'settings' ? overlay.tab : undefined}
-        />
+        <WhenOpened open={overlay?.kind === 'settings'}>
+          <SettingsDialog
+            open={overlay?.kind === 'settings'}
+            onOpenChange={onOpenChange}
+            initialTab={overlay?.kind === 'settings' ? overlay.tab : undefined}
+          />
+        </WhenOpened>
       )}
       {auth.current && (
-        <JoinTeamDialog
-          open={overlay?.kind === 'join'}
-          onOpenChange={onOpenChange}
-        />
+        <WhenOpened open={overlay?.kind === 'join'}>
+          <JoinTeamDialog
+            open={overlay?.kind === 'join'}
+            onOpenChange={onOpenChange}
+          />
+        </WhenOpened>
       )}
-      <SeasonCreateDialog
-        open={overlay?.kind === 'seasonCreate'}
-        onOpenChange={onOpenChange}
-        onCreated={() => shell.invalidate()}
-      />
+      <WhenOpened open={overlay?.kind === 'seasonCreate'}>
+        <SeasonCreateDialog
+          open={overlay?.kind === 'seasonCreate'}
+          onOpenChange={onOpenChange}
+          onCreated={() => shell.invalidate()}
+        />
+      </WhenOpened>
       <ConfirmDialog
         open={overlay?.kind === 'logout'}
         onOpenChange={onOpenChange}

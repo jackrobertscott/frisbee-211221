@@ -22,43 +22,51 @@ import {
 } from 'lucide-react'
 import {useState} from 'react'
 import {useAuth} from '../../core/auth/useAuth'
-import {useEndpoint} from '../../core/endpoints/useEndpoint'
-import {useLoad} from '../../core/hooks/useLoad'
-import {$FeatureCompetitionLoad} from '../../core/endpoints/Feature'
+import {lazyPart, WhenOpened} from '../../core/lazyPart'
 import {navigate} from '../../core/router/navigate'
-import {FixtureAdjustDialog} from './FixtureAdjustDialog'
-import {FixtureEditDialog} from './FixtureEditDialog'
 import {FixtureGames, fixtureLayout} from './FixtureGames'
-import {FixtureGenerateDialog} from './FixtureGenerateDialog'
 import './fixtures.css'
 import {FixtureRow, FixtureRowSkeletons} from '../common/FixtureRow'
 import {Loading} from '../common/Loading'
 import {fmtDate} from '../common/format'
-import {useShell} from '../shell/ShellProvider'
+import {type TCompetition, useCompetition} from '../common/useCompetition'
+
+const FixtureAdjustDialog = lazyPart(() =>
+  import('./FixtureAdjustDialog').then((m) => m.FixtureAdjustDialog),
+)
+const FixtureEditDialog = lazyPart(() =>
+  import('./FixtureEditDialog').then((m) => m.FixtureEditDialog),
+)
+const FixtureGenerateDialog = lazyPart(() =>
+  import('./FixtureGenerateDialog').then((m) => m.FixtureGenerateDialog),
+)
 
 const DAY = 24 * 60 * 60 * 1000
 const isUpcoming = (f: TFixture) =>
   new Date(f.date).getTime() + DAY > Date.now()
+
+const upcomingIds = (data: TCompetition) =>
+  data.fixtures.filter(isUpcoming).map((f) => f.id)
 
 const shareUrl = (fixtureId: string) =>
   `${window.location.origin}/?fixtureId=${encodeURIComponent(fixtureId)}`
 
 export function FixturesPage() {
   const auth = useAuth()
-  const shell = useShell()
   const isAdmin = auth.can(authPoint.fixtureManage)
   const seasonId = auth.season?.id
-  const $load = useEndpoint($FeatureCompetitionLoad)
-  const [open, openSet] = useState<string[]>([])
   const [editing, editingSet] = useState<TFixture | 'new' | null>(null)
   const [generating, generatingSet] = useState(false)
   const [adjusting, adjustingSet] = useState(false)
-  const competition = useLoad(async () => {
-    if (!seasonId) return {teams: [], fixtures: []}
-    const data = await $load.fetch({seasonId})
-    openSet(data.fixtures.filter(isUpcoming).map((f) => f.id))
-    return data
-  }, [seasonId, shell.version])
+  const competition = useCompetition((next, previous) => {
+    const seen = previous?.fixtures.map((f) => f.id) ?? []
+    const added = upcomingIds(next).filter((id) => !seen.includes(id))
+    // rounds already on screen stay as the person left them
+    openSet((o) => (previous ? [...o, ...added] : added))
+  })
+  const [open, openSet] = useState(() =>
+    competition.data ? upcomingIds(competition.data) : [],
+  )
   const teams = competition.data?.teams ?? []
   const fixtures = competition.data?.fixtures ?? []
   const next = fixtures.find(isUpcoming)
@@ -212,36 +220,42 @@ export function FixturesPage() {
 
       {isAdmin && seasonId && (
         <>
-          <FixtureEditDialog
-            fixture={editing}
-            teams={teams}
-            onClose={() => editingSet(null)}
-            onDone={() => {
-              editingSet(null)
-              done()
-            }}
-          />
-          <FixtureGenerateDialog
-            open={generating}
-            onOpenChange={generatingSet}
-            seasonId={seasonId}
-            teams={teams}
-            fixtures={fixtures}
-            onDone={() => {
-              generatingSet(false)
-              done()
-            }}
-          />
-          <FixtureAdjustDialog
-            open={adjusting}
-            onOpenChange={adjustingSet}
-            fixtures={fixtures}
-            seasonId={seasonId}
-            onDone={() => {
-              adjustingSet(false)
-              done()
-            }}
-          />
+          <WhenOpened open={editing !== null}>
+            <FixtureEditDialog
+              fixture={editing}
+              teams={teams}
+              onClose={() => editingSet(null)}
+              onDone={() => {
+                editingSet(null)
+                done()
+              }}
+            />
+          </WhenOpened>
+          <WhenOpened open={generating}>
+            <FixtureGenerateDialog
+              open={generating}
+              onOpenChange={generatingSet}
+              seasonId={seasonId}
+              teams={teams}
+              fixtures={fixtures}
+              onDone={() => {
+                generatingSet(false)
+                done()
+              }}
+            />
+          </WhenOpened>
+          <WhenOpened open={adjusting}>
+            <FixtureAdjustDialog
+              open={adjusting}
+              onOpenChange={adjustingSet}
+              fixtures={fixtures}
+              seasonId={seasonId}
+              onDone={() => {
+                adjustingSet(false)
+                done()
+              }}
+            />
+          </WhenOpened>
         </>
       )}
     </div>

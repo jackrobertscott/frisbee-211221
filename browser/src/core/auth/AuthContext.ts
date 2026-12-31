@@ -21,7 +21,10 @@ export interface TAuthPayload {
 }
 
 export interface TAuthContext {
+  /** Whether the app can be shown, possibly from what this device last saw. */
   loaded: boolean
+  /** Whether the latest season and session have arrived (or failed to). */
+  refreshed: boolean
   season?: TSeason
   current?: TAuth
   login: (data: TAuthPayload) => void
@@ -40,6 +43,7 @@ const contextNoop = (key: string) => (): any =>
 
 export const AuthContext = createContext<TAuthContext>({
   loaded: false,
+  refreshed: false,
   login: contextNoop('login'),
   logout: contextNoop('logout'),
   invalidate: contextNoop('invalidate'),

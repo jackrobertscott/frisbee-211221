@@ -16,9 +16,7 @@ import {
 import {Flag, ListOrdered, Medal, Pencil, Trophy} from 'lucide-react'
 import {type ReactNode, useMemo, useState} from 'react'
 import {useAuth} from '../../core/auth/useAuth'
-import {useEndpoint} from '../../core/endpoints/useEndpoint'
-import {useLoad} from '../../core/hooks/useLoad'
-import {$FeatureCompetitionLoad} from '../../core/endpoints/Feature'
+import {lazyPart, WhenOpened} from '../../core/lazyPart'
 import {
   byLadder,
   formatRatioPercent,
@@ -27,30 +25,27 @@ import {
   type TTally,
   type TTallyChart,
 } from './tally'
-import {FinalResultsDialog} from './FinalResultsDialog'
-import {TallyDialog} from './TallyDialog'
 import './ladder.css'
 import {MissingReportsButton} from '../reports/MissingReports'
 import {FixtureRow, FixtureRowSkeletons} from '../common/FixtureRow'
 import {Score} from '../common/Score'
 import {TeamName} from '../common/TeamName'
 import {fmtDate} from '../common/format'
-import {useShell} from '../shell/ShellProvider'
+import {useCompetition} from '../common/useCompetition'
+
+const FinalResultsDialog = lazyPart(() =>
+  import('./FinalResultsDialog').then((m) => m.FinalResultsDialog),
+)
+const TallyDialog = lazyPart(() =>
+  import('./TallyDialog').then((m) => m.TallyDialog),
+)
 
 type TGame = TFixture['games'][number]
 
 export function LadderPage() {
   const auth = useAuth()
-  const shell = useShell()
   const season = auth.season
-  const $competitionLoad = useEndpoint($FeatureCompetitionLoad)
-  const competition = useLoad(
-    () =>
-      season
-        ? $competitionLoad.fetch({seasonId: season.id})
-        : Promise.resolve({teams: [], fixtures: []}),
-    [season?.id, shell.version],
-  )
+  const competition = useCompetition()
   const teams = competition.data?.teams ?? []
   const fixtures = competition.data?.fixtures
   const tally = useMemo(() => tallyChart(fixtures ?? []), [fixtures])
@@ -267,27 +262,31 @@ export function LadderPage() {
       )}
 
       {season && canSeason && (
-        <FinalResultsDialog
-          open={finalsOpen}
-          onOpenChange={finalsOpenSet}
-          season={season}
-          teams={teams}
-          divisions={divisions}
-          onSaved={(updated) => {
-            auth.seasonSet(updated, true)
-            finalsOpenSet(false)
-          }}
-        />
+        <WhenOpened open={finalsOpen}>
+          <FinalResultsDialog
+            open={finalsOpen}
+            onOpenChange={finalsOpenSet}
+            season={season}
+            teams={teams}
+            divisions={divisions}
+            onSaved={(updated) => {
+              auth.seasonSet(updated, true)
+              finalsOpenSet(false)
+            }}
+          />
+        </WhenOpened>
       )}
       {canFixture && (
-        <TallyDialog
-          fixture={editing}
-          onClose={() => editingSet(undefined)}
-          onSaved={() => {
-            editingSet(undefined)
-            competition.reload()
-          }}
-        />
+        <WhenOpened open={!!editing}>
+          <TallyDialog
+            fixture={editing}
+            onClose={() => editingSet(undefined)}
+            onSaved={() => {
+              editingSet(undefined)
+              competition.reload()
+            }}
+          />
+        </WhenOpened>
       )}
     </div>
   )
@@ -356,14 +355,21 @@ function LadderCard({
             render: (t) => (
               <span
                 className={
-                  t.id === myTeamId ? 'fr-mine fr-ladder-team' : 'fr-ladder-team'
+                  t.id === myTeamId
+                    ? 'fr-mine fr-ladder-team'
+                    : 'fr-ladder-team'
                 }
               >
                 <TeamName team={t} />
               </span>
             ),
           },
-          {key: 'games', header: 'Games', align: 'right', render: n((t) => t.games)},
+          {
+            key: 'games',
+            header: 'Games',
+            align: 'right',
+            render: n((t) => t.games),
+          },
           {
             key: 'points',
             header: 'Points',
@@ -374,9 +380,24 @@ function LadderCard({
               </b>
             ),
           },
-          {key: 'wins', header: 'Wins', align: 'right', render: n((t) => t.wins)},
-          {key: 'loses', header: 'Losses', align: 'right', render: n((t) => t.loses)},
-          {key: 'draws', header: 'Draws', align: 'right', render: n((t) => t.draws)},
+          {
+            key: 'wins',
+            header: 'Wins',
+            align: 'right',
+            render: n((t) => t.wins),
+          },
+          {
+            key: 'loses',
+            header: 'Losses',
+            align: 'right',
+            render: n((t) => t.loses),
+          },
+          {
+            key: 'draws',
+            header: 'Draws',
+            align: 'right',
+            render: n((t) => t.draws),
+          },
           {
             key: 'ratio',
             header: 'Ratio',
@@ -386,8 +407,18 @@ function LadderCard({
             ),
           },
           {key: 'for', header: 'For', align: 'right', render: n((t) => t.for)},
-          {key: 'against', header: 'Agst', align: 'right', render: n((t) => t.against)},
-          {key: 'aveFor', header: 'Avg for', align: 'right', render: n((t) => t.aveFor)},
+          {
+            key: 'against',
+            header: 'Agst',
+            align: 'right',
+            render: n((t) => t.against),
+          },
+          {
+            key: 'aveFor',
+            header: 'Avg for',
+            align: 'right',
+            render: n((t) => t.aveFor),
+          },
           {
             key: 'aveAgainst',
             header: 'Avg agst',

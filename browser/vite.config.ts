@@ -29,10 +29,36 @@ const homeScreenIcon = (): Plugin => {
   }
 }
 
+/** Starts connecting to the API server while the app's code is downloading. */
+const serverPreconnect = (): Plugin => {
+  let server: string | undefined
+  return {
+    name: 'server-preconnect',
+    configResolved: ({env}) => {
+      server = env.VITE_URL_SERVER
+    },
+    transformIndexHtml: () =>
+      server
+        ? [
+            {
+              tag: 'link',
+              attrs: {
+                rel: 'preconnect',
+                href: new URL(server).origin,
+                crossorigin: true,
+              },
+              injectTo: 'head-prepend',
+            },
+          ]
+        : [],
+  }
+}
+
 export default defineConfig({
   plugins: [
     react(),
     homeScreenIcon(),
+    serverPreconnect(),
     babel({
       presets: [reactCompilerPreset()],
     }),
@@ -57,7 +83,6 @@ export default defineConfig({
     rolldownOptions: {
       output: {
         comments: false, // hide comments in bundled output
-        keepNames: true, // preserve function/class names used at runtime
       },
     },
   },
