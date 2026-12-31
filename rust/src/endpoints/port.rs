@@ -141,6 +141,9 @@ async fn mock_generate(payload: MockGeneratePayload, ctx: Ctx) -> AppResult<()> 
         .await
 }
 
+/// SQLite limits how many values one statement can take.
+const ID_BATCH: usize = 1000;
+
 async fn delete_all_mock_data(ctx: Ctx) -> AppResult<()> {
     ctx.require_access().await?;
     ctx.db()
@@ -151,13 +154,30 @@ async fn delete_all_mock_data(ctx: Ctx) -> AppResult<()> {
                 .into_iter()
                 .map(|team| team.id)
                 .collect();
+            let mock_user_ids: Vec<String> = USER
+                .tx(c)
+                .get_many(&User::IS_MOCK.eq(true), &crate::db::Query::new())?
+                .into_iter()
+                .map(|user| user.id)
+                .collect();
             MEMBER.tx(c).delete_many(&Member::IS_MOCK.eq(true))?;
+            // real players may have joined mock teams, and mock users real ones
+            for ids in mock_user_ids.chunks(ID_BATCH) {
+                MEMBER
+                    .tx(c)
+                    .delete_many(&Member::USER_ID.is_in(ids.iter().cloned()))?;
+            }
+            for ids in mock_team_ids.chunks(ID_BATCH) {
+                MEMBER
+                    .tx(c)
+                    .delete_many(&Member::TEAM_ID.is_in(ids.iter().cloned()))?;
+                REPORT.tx(c).delete_many(&Filter::or([
+                    Report::TEAM_ID.is_in(ids.iter().cloned()),
+                    Report::TEAM_AGAINST_ID.is_in(ids.iter().cloned()),
+                ]))?;
+            }
             TEAM.tx(c).delete_many(&Team::IS_MOCK.eq(true))?;
             USER.tx(c).delete_many(&User::IS_MOCK.eq(true))?;
-            REPORT.tx(c).delete_many(&Filter::or([
-                Report::TEAM_ID.is_in(mock_team_ids.clone()),
-                Report::TEAM_AGAINST_ID.is_in(mock_team_ids),
-            ]))?;
             Ok(())
         })
         .await

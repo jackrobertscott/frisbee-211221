@@ -140,6 +140,7 @@ pub fn user_message_for_error_code(error_code: &str) -> Option<&'static str> {
         "intrusion.origin_forbidden" => "This action is not available from here.",
         "intrusion.suspicious_request" => "This page is not available.",
 
+        "member.already_accepted" => "This member has already been accepted.",
         "member.already_captain" => "This member is already the captain.",
         "member.already_on_other_team" => "This person is already on another team for this season.",
         "member.captain_required" => "Only a team captain can do that.",

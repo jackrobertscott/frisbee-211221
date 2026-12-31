@@ -1,10 +1,11 @@
 //! Port of `server/src/endpoints/Member.ts` — endpoints for
 //! `shared/src/endpoints/MemberDef.ts` (`crate::shared::contract::member`).
 
-use crate::auth::require::require_team;
+use crate::auth::require::{recheck_user, require_team};
 use crate::db::{Patch, Query};
 use crate::http::endpoint::{Ctx, Endpoint};
 use crate::js;
+use crate::services::memberships::take_season_memberships;
 use crate::services::team_captaincy::require_captain_or_admin;
 use crate::services::user_email;
 use crate::services::user_fields::select_public_user_fields;
@@ -15,6 +16,7 @@ use crate::shared::contract::member::{
 use crate::shared::errors::{AppResult, ErrorOptions, bad_request_error, conflict_error};
 use crate::shared::schemas::{GenderMatching, Member, Team, User, UserPublic};
 use crate::tables::{MEMBER, TEAM, USER};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -91,15 +93,13 @@ async fn list_of_team(team_id: String, ctx: Ctx) -> AppResult<ListOfTeamResult> 
 
 async fn lookup_by_email(payload: LookupPayload, ctx: Ctx) -> AppResult<LookupResult> {
     let (current, _) = ctx.require_access().await?;
-    require_captain_or_admin(
-        ctx.db(),
-        &current,
-        &payload.team_id,
-        ADD_MEMBERS_MESSAGE,
-        None,
-    )
-    .await?;
-    let user = user_email::maybe_user(ctx.db(), &payload.email).await?;
+    let user = ctx
+        .db()
+        .call(move |c| {
+            require_captain_or_admin(c, &current, &payload.team_id, ADD_MEMBERS_MESSAGE, None)?;
+            user_email::maybe_user_tx(c, &payload.email)
+        })
+        .await?;
     Ok(LookupResult {
         exists: user.is_some(),
         user: user.as_ref().map(select_public_user_fields),
@@ -107,231 +107,225 @@ async fn lookup_by_email(payload: LookupPayload, ctx: Ctx) -> AppResult<LookupRe
 }
 
 async fn create(payload: CreatePayload, ctx: Ctx) -> AppResult<Member> {
-    let (current, _) = ctx.require_access().await?;
-    let db = ctx.db();
-    require_captain_or_admin(db, &current, &payload.team_id, ADD_MEMBERS_MESSAGE, None).await?;
-    let team = TEAM.get_one(db, Team::ID.eq(&payload.team_id)).await?;
-    let user = match user_email::maybe_user(db, &payload.email).await? {
-        Some(user) => user,
-        None => {
-            let first_name = payload.first_name.filter(|v| !js::trim(v).is_empty());
-            let last_name = payload.last_name.filter(|v| !js::trim(v).is_empty());
-            let (Some(first_name), Some(last_name), Some(gender_matching)) =
-                (first_name, last_name, payload.gender_matching)
-            else {
-                return Err(bad_request_error(
-                    "First name, last name, and gender matching are required for a new user.",
-                    ErrorOptions::code("member.user_details_required"),
-                ));
+    let (current, session) = ctx.require_access().await?;
+    let jwt_secret = ctx.config().jwt_secret.clone();
+    ctx.db()
+        .transaction(move |c| {
+            let current = recheck_user(c, &current, &session)?;
+            require_captain_or_admin(c, &current, &payload.team_id, ADD_MEMBERS_MESSAGE, None)?;
+            let team = TEAM.tx(c).get_one(&Team::ID.eq(&payload.team_id))?;
+            let user = match user_email::maybe_user_tx(c, &payload.email)? {
+                Some(user) => user,
+                None => create_member_user(c, &jwt_secret, payload)?,
             };
-            let emails = [user_email::create(
-                &ctx.config().jwt_secret,
-                &payload.email,
-                true,
-                None,
-            )?];
-            USER.create_one(
-                db,
-                json!({
-                    "firstName": first_name,
-                    "lastName": last_name,
-                    "genderMatching": gender_matching,
-                    "termsAccepted": false,
-                    "emails": emails,
-                }),
-            )
-            .await?
-        }
-    };
-    let member = MEMBER
-        .maybe_one(
-            db,
-            Member::USER_ID
-                .eq(&user.id)
-                .and_also(Member::SEASON_ID.eq(&team.season_id)),
-        )
-        .await?;
-    if let Some(member) = member {
-        if member.team_id != team.id {
-            return Err(conflict_error(
-                "User is already a member of another team.",
-                ErrorOptions::code("member.already_on_other_team"),
-            ));
-        }
-        return MEMBER
-            .update_one(
-                db,
-                Member::ID.eq(&member.id),
-                Patch::new()
-                    .set(Member::PENDING, false)
-                    .set(Member::UPDATED_ON, js::date::now_iso()),
-            )
-            .await;
-    }
-    MEMBER
-        .create_one(
-            db,
-            json!({
+            let members = take_season_memberships(c, &user.id, &team.season_id)?;
+            let (on_team, elsewhere): (Vec<_>, Vec<_>) = members
+                .into_iter()
+                .partition(|member| member.team_id == team.id);
+            // merged accounts can hold memberships of several teams
+            let allowed = match on_team.first() {
+                Some(member) => !member.pending || elsewhere.iter().all(|other| other.pending),
+                None => elsewhere.is_empty(),
+            };
+            if !allowed {
+                return Err(conflict_error(
+                    "User is already a member of another team.",
+                    ErrorOptions::code("member.already_on_other_team"),
+                ));
+            }
+            if let Some(member) = on_team.first() {
+                return MEMBER.tx(c).update_one(
+                    &Member::ID.eq(&member.id),
+                    &Patch::new()
+                        .set(Member::PENDING, false)
+                        .set(Member::UPDATED_ON, js::date::now_iso()),
+                );
+            }
+            MEMBER.tx(c).create_one(json!({
                 "userId": user.id,
                 "seasonId": team.season_id,
                 "teamId": team.id,
                 "pending": false,
-            }),
-        )
+            }))
+        })
         .await
 }
 
-async fn remove(member_id: String, ctx: Ctx) -> AppResult<()> {
-    let (user, _) = ctx.require_access().await?;
-    let db = ctx.db();
-    let Some(member_delete) = MEMBER.maybe_one(db, Member::ID.eq(&member_id)).await? else {
-        return Ok(());
+/// The new account for a member added by an email nobody uses yet.
+fn create_member_user(c: &Connection, jwt_secret: &str, payload: CreatePayload) -> AppResult<User> {
+    let first_name = payload.first_name.filter(|v| !js::trim(v).is_empty());
+    let last_name = payload.last_name.filter(|v| !js::trim(v).is_empty());
+    let (Some(first_name), Some(last_name), Some(gender_matching)) =
+        (first_name, last_name, payload.gender_matching)
+    else {
+        return Err(bad_request_error(
+            "First name, last name, and gender matching are required for a new user.",
+            ErrorOptions::code("member.user_details_required"),
+        ));
     };
-    let delete_id = member_delete.id.clone();
-    // members may leave
-    let is_self = move |member: &Member| member.id == delete_id;
-    require_captain_or_admin(
-        db,
-        &user,
-        &member_delete.team_id,
-        "Failed: only the team captain can delete members.",
-        Some(&is_self),
-    )
-    .await?;
-    if member_delete.captain == Some(true) {
-        let successor = MEMBER
-            .maybe_one_sorted(
-                db,
-                Member::PENDING
-                    .eq(false)
-                    .and_also(Member::TEAM_ID.eq(&member_delete.team_id))
-                    .and_also(Member::ID.ne(&member_delete.id)),
-                Query::new().sort([Member::CREATED_ON.asc()]),
-            )
-            .await?;
-        if let Some(successor) = successor {
-            MEMBER
-                .update_one(
-                    db,
-                    Member::ID.eq(&successor.id),
-                    Patch::new().set(Member::CAPTAIN, true),
-                )
-                .await?;
-        }
+    let emails = [user_email::create(jwt_secret, &payload.email, true, None)?];
+    USER.tx(c).create_one(json!({
+        "firstName": first_name,
+        "lastName": last_name,
+        "genderMatching": gender_matching,
+        "termsAccepted": false,
+        "emails": emails,
+    }))
+}
+
+async fn remove(member_id: String, ctx: Ctx) -> AppResult<()> {
+    let (user, session) = ctx.require_access().await?;
+    ctx.db()
+        .transaction(move |c| {
+            let user = recheck_user(c, &user, &session)?;
+            let Some(removed) = MEMBER.tx(c).maybe_one(&Member::ID.eq(&member_id))? else {
+                return Ok(());
+            };
+            // members may leave
+            let is_self = |member: &Member| member.id == removed.id;
+            require_captain_or_admin(
+                c,
+                &user,
+                &removed.team_id,
+                "Failed: only the team captain can delete members.",
+                Some(&is_self),
+            )?;
+            MEMBER.tx(c).delete_one(&Member::ID.eq(&removed.id))?;
+            if removed.captain == Some(true) {
+                promote_successor(c, &removed.team_id)?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// Makes the longest-standing confirmed member captain when the team has none.
+fn promote_successor(c: &Connection, team_id: &str) -> AppResult<()> {
+    let confirmed = Member::TEAM_ID
+        .eq(team_id)
+        .and_also(Member::PENDING.eq(false));
+    let captains = MEMBER
+        .tx(c)
+        .count(&confirmed.clone().and_also(Member::CAPTAIN.eq(true)))?;
+    if captains > 0 {
+        return Ok(());
     }
-    MEMBER.delete_one(db, Member::ID.eq(&member_id)).await?;
+    let successor = MEMBER
+        .tx(c)
+        .maybe_one_sorted(&confirmed, &Query::new().sort([Member::CREATED_ON.asc()]))?;
+    if let Some(successor) = successor {
+        MEMBER.tx(c).update_one(
+            &Member::ID.eq(&successor.id),
+            &Patch::new().set(Member::CAPTAIN, true),
+        )?;
+    }
     Ok(())
 }
 
 async fn request_create(team_id: String, ctx: Ctx) -> AppResult<Member> {
-    let (user, _) = ctx.require_access().await?;
-    let db = ctx.db();
-    let team = TEAM.get_one(db, Team::ID.eq(&team_id)).await?;
-    let member = MEMBER
-        .maybe_one(
-            db,
-            Member::USER_ID
-                .eq(&user.id)
-                .and_also(Member::TEAM_ID.eq(&team.id)),
-        )
-        .await?;
-    if member.is_some() {
-        return Err(conflict_error(
-            "You have already requested membership to this team.",
-            ErrorOptions::code("member.request_exists"),
-        ));
-    }
-    let elsewhere = MEMBER
-        .count(
-            db,
-            Member::USER_ID
-                .eq(&user.id)
-                .and_also(Member::SEASON_ID.eq(&team.season_id)),
-        )
-        .await?;
-    if elsewhere > 0 {
-        return Err(conflict_error(
-            "You have already requested membership to another team.",
-            ErrorOptions::code("member.request_exists"),
-        ));
-    }
-    MEMBER
-        .create_one(
-            db,
-            json!({
+    let (user, session) = ctx.require_access().await?;
+    ctx.db()
+        .transaction(move |c| {
+            let user = recheck_user(c, &user, &session)?;
+            let team = TEAM.tx(c).get_one(&Team::ID.eq(&team_id))?;
+            let members = take_season_memberships(c, &user.id, &team.season_id)?;
+            if members.iter().any(|member| member.team_id == team.id) {
+                return Err(conflict_error(
+                    "You have already requested membership to this team.",
+                    ErrorOptions::code("member.request_exists"),
+                ));
+            }
+            if !members.is_empty() {
+                return Err(conflict_error(
+                    "You have already requested membership to another team.",
+                    ErrorOptions::code("member.request_exists"),
+                ));
+            }
+            MEMBER.tx(c).create_one(json!({
                 "seasonId": team.season_id,
                 "teamId": team.id,
                 "userId": user.id,
                 "pending": true,
-            }),
-        )
+            }))
+        })
         .await
 }
 
 async fn accept_or_decline(payload: AcceptOrDeclinePayload, ctx: Ctx) -> AppResult<()> {
-    let (user, _) = ctx.require_access().await?;
-    let db = ctx.db();
-    let member = MEMBER
-        .get_one(db, Member::ID.eq(&payload.member_id))
-        .await?;
-    require_captain_or_admin(
-        db,
-        &user,
-        &member.team_id,
-        "Failed: only the team captain can accept or deny members.",
-        None,
-    )
-    .await?;
-    if payload.accept {
-        MEMBER
-            .update_one(
-                db,
-                Member::ID.eq(&member.id),
-                Patch::new().set(Member::PENDING, false),
-            )
-            .await?;
-    } else {
-        MEMBER.delete_one(db, Member::ID.eq(&member.id)).await?;
-    }
-    Ok(())
+    let (user, session) = ctx.require_access().await?;
+    ctx.db()
+        .transaction(move |c| {
+            let user = recheck_user(c, &user, &session)?;
+            let member = MEMBER.tx(c).get_one(&Member::ID.eq(&payload.member_id))?;
+            require_captain_or_admin(
+                c,
+                &user,
+                &member.team_id,
+                "Failed: only the team captain can accept or deny members.",
+                None,
+            )?;
+            if payload.accept {
+                // merged accounts can hold memberships of several teams
+                let elsewhere = take_season_memberships(c, &member.user_id, &member.season_id)?
+                    .iter()
+                    .any(|other| other.team_id != member.team_id && !other.pending);
+                if member.pending && elsewhere {
+                    return Err(conflict_error(
+                        "User is already a member of another team.",
+                        ErrorOptions::code("member.already_on_other_team"),
+                    ));
+                }
+                MEMBER.tx(c).update_one(
+                    &Member::ID.eq(&member.id),
+                    &Patch::new().set(Member::PENDING, false),
+                )?;
+                return Ok(());
+            }
+            // someone else accepted the request first
+            if !member.pending {
+                return Err(conflict_error(
+                    "This member has already been accepted.",
+                    ErrorOptions::code("member.already_accepted"),
+                ));
+            }
+            MEMBER.tx(c).delete_one(&Member::ID.eq(&member.id))?;
+            Ok(())
+        })
+        .await
 }
 
 async fn set_captain(member_id: String, ctx: Ctx) -> AppResult<Member> {
-    let (user, _) = ctx.require_access().await?;
-    let db = ctx.db();
-    let member = MEMBER.get_one(db, Member::ID.eq(&member_id)).await?;
-    if member.captain == Some(true) {
-        return Err(conflict_error(
-            "This member is already the captain of the team.",
-            ErrorOptions::code("member.already_captain"),
-        ));
-    }
-    require_captain_or_admin(
-        db,
-        &user,
-        &member.team_id,
-        "Failed: only the team captain can perform this action.",
-        None,
-    )
-    .await?;
-    // the team may have no captain yet (ignore a missing one)
-    let _ = MEMBER
-        .update_one(
-            db,
-            Member::TEAM_ID
-                .eq(&member.team_id)
-                .and_also(Member::CAPTAIN.eq(true)),
-            Patch::new().set(Member::CAPTAIN, false),
-        )
-        .await;
-    MEMBER
-        .update_one(
-            db,
-            Member::ID.eq(&member.id),
-            Patch::new()
-                .set(Member::CAPTAIN, true)
-                .set(Member::PENDING, false),
-        )
+    let (user, session) = ctx.require_access().await?;
+    ctx.db()
+        .transaction(move |c| {
+            let user = recheck_user(c, &user, &session)?;
+            let member = MEMBER.tx(c).get_one(&Member::ID.eq(&member_id))?;
+            if member.captain == Some(true) {
+                return Err(conflict_error(
+                    "This member is already the captain of the team.",
+                    ErrorOptions::code("member.already_captain"),
+                ));
+            }
+            require_captain_or_admin(
+                c,
+                &user,
+                &member.team_id,
+                "Failed: only the team captain can perform this action.",
+                None,
+            )?;
+            MEMBER.tx(c).update_many(
+                &Member::TEAM_ID
+                    .eq(&member.team_id)
+                    .and_also(Member::CAPTAIN.eq(true)),
+                &Patch::new().set(Member::CAPTAIN, false),
+            )?;
+            MEMBER.tx(c).update_one(
+                &Member::ID.eq(&member.id),
+                &Patch::new()
+                    .set(Member::CAPTAIN, true)
+                    .set(Member::PENDING, false),
+            )
+        })
         .await
 }
 

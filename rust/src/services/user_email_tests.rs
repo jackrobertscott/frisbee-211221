@@ -358,3 +358,162 @@ mod user_email_remove {
         );
     }
 }
+
+mod user_email_stale_user {
+    use super::*;
+
+    #[tokio::test]
+    async fn edits_keep_changes_made_since_the_user_was_read() {
+        let app = TestApp::new(vec![]);
+        let user = create_user(
+            &app,
+            vec![with(email(&app, "one@example.com"), |e| e.primary = true)],
+        )
+        .await;
+        add(&app.state, &user, "two@example.com", |_| Ok(()))
+            .await
+            .unwrap();
+        // `user` was read before two@example.com was added
+        let next = add(&app.state, &user, "three@example.com", |_| Ok(()))
+            .await
+            .unwrap();
+        let values: Vec<&str> = next.emails.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(
+            values,
+            ["one@example.com", "two@example.com", "three@example.com"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_code_does_not_replace_a_newer_one() {
+        let app = TestApp::new(vec![]);
+        let created_on = eleven_minutes_ago();
+        let user = create_user(
+            &app,
+            vec![with(email(&app, "newer@example.com"), |e| {
+                e.primary = true;
+                e.created_on = created_on.clone();
+            })],
+        )
+        .await;
+        // a resend lands after `user` was read for the expired code
+        let resent = code_send_save(&app.state, &user, "newer@example.com", "Resent")
+            .await
+            .unwrap();
+        let error = assert_code_valid(
+            &app.state,
+            &user,
+            "newer@example.com",
+            "ABCD1234",
+            "4.4.4.4",
+            "Expired",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.error_code, "user.code_expired");
+        let stored = USER.get_one(app.db(), User::ID.eq(&user.id)).await.unwrap();
+        assert_eq!(stored.emails[0].code, resent.emails[0].code);
+    }
+
+    #[tokio::test]
+    async fn a_code_verifies_only_once() {
+        let app = TestApp::new(vec![]);
+        let user = create_user(
+            &app,
+            vec![with(email(&app, "once@example.com"), |e| e.primary = true)],
+        )
+        .await;
+        verify(&app.state, &user, "once@example.com", None)
+            .await
+            .unwrap();
+        let error = verify(&app.state, &user, "once@example.com", Some("hashed".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code, "user.code_invalid");
+        let stored = USER.get_one(app.db(), User::ID.eq(&user.id)).await.unwrap();
+        assert_eq!(stored.password, None);
+    }
+}
+
+mod user_email_failed_delivery {
+    use super::*;
+    use crate::db::Patch;
+
+    /// An app whose code emails all fail to send.
+    fn failing_app() -> TestApp {
+        let app = TestApp::with_config(vec![], |config| config.is_production = true);
+        *app.transport.fail_with.lock().unwrap() = Some("MessageRejected".into());
+        app
+    }
+
+    async fn stored(app: &TestApp, user: &User) -> User {
+        USER.get_one(app.db(), User::ID.eq(&user.id)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn adding_an_email_is_undone() {
+        let app = failing_app();
+        let user = create_user(
+            &app,
+            vec![with(email(&app, "kept@example.com"), |e| e.primary = true)],
+        )
+        .await;
+        add(&app.state, &user, "unsent@example.com", |_| Ok(()))
+            .await
+            .unwrap_err();
+        let emails = stored(&app, &user).await.emails;
+        assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].value, "kept@example.com");
+    }
+
+    #[tokio::test]
+    async fn an_expired_code_stays_so_it_can_be_tried_again() {
+        let app = failing_app();
+        let created_on = eleven_minutes_ago();
+        let user = create_user(
+            &app,
+            vec![with(email(&app, "expired@example.com"), |e| {
+                e.primary = true;
+                e.created_on = created_on.clone();
+            })],
+        )
+        .await;
+        assert_code_valid(
+            &app.state,
+            &user,
+            "expired@example.com",
+            "ABCD1234",
+            "5.5.5.5",
+            "Expired",
+        )
+        .await
+        .unwrap_err();
+        let emails = stored(&app, &user).await.emails;
+        assert_eq!(emails[0].code, user.emails[0].code);
+        assert_eq!(emails[0].created_on, created_on);
+    }
+
+    #[tokio::test]
+    async fn a_new_account_is_only_taken_back_while_unused() {
+        let app = TestApp::new(vec![]);
+        let unused = create_user(&app, vec![email(&app, "unused@example.com")]).await;
+        undo_create_user(app.db(), &unused).await.unwrap();
+        assert!(
+            maybe_user(app.db(), "unused@example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let used = create_user(&app, vec![email(&app, "used@example.com")]).await;
+        USER.update_one(
+            app.db(),
+            User::ID.eq(&used.id),
+            Patch::new().set(User::PASSWORD, "hashed"),
+        )
+        .await
+        .unwrap();
+        undo_create_user(app.db(), &used).await.unwrap();
+        stored(&app, &used).await;
+    }
+}

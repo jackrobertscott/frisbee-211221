@@ -12,6 +12,7 @@ use crate::tables::{FIXTURE, MEMBER, REPORT, SESSION, USER};
 pub enum MemberMergeStep {
     Delete { member_id: String },
     Move { member_id: String },
+    MakeCaptain { member_id: String },
 }
 
 /// `TReportUserReferences`.
@@ -72,6 +73,14 @@ pub async fn merge_users(db: &Db, user1_id: &str, user2_id: &str) -> AppResult<U
                         &Member::ID.eq(&member_id),
                         &Patch::new()
                             .set(Member::USER_ID, user1.id.clone())
+                            .set(Member::UPDATED_ON, updated_on.clone()),
+                    )?;
+                }
+                MemberMergeStep::MakeCaptain { member_id } => {
+                    MEMBER.tx(c).update_one(
+                        &Member::ID.eq(&member_id),
+                        &Patch::new()
+                            .set(Member::CAPTAIN, true)
                             .set(Member::UPDATED_ON, updated_on.clone()),
                     )?;
                 }
@@ -141,7 +150,7 @@ pub async fn merge_users(db: &Db, user1_id: &str, user2_id: &str) -> AppResult<U
 /// `planMemberMerge(u1Members, u2Members)`: the member writes that move
 /// `user2`'s memberships to `user1`, in order. When both are on the same
 /// team in a season one membership is dropped, keeping `user2`'s only when it
-/// is confirmed and `user1`'s is pending.
+/// is confirmed and `user1`'s is pending. The captaincy carries over.
 pub fn plan_member_merge(u1_members: &[Member], u2_members: &[Member]) -> Vec<MemberMergeStep> {
     let mut steps = Vec::new();
     for u2m in u2_members {
@@ -160,9 +169,16 @@ pub fn plan_member_merge(u1_members: &[Member], u2_members: &[Member]) -> Vec<Me
                     member_id: u2m.id.clone(),
                 });
             }
-            Some(_) => steps.push(MemberMergeStep::Delete {
-                member_id: u2m.id.clone(),
-            }),
+            Some(u1m) => {
+                steps.push(MemberMergeStep::Delete {
+                    member_id: u2m.id.clone(),
+                });
+                if u2m.captain == Some(true) && !u2m.pending && u1m.captain != Some(true) {
+                    steps.push(MemberMergeStep::MakeCaptain {
+                        member_id: u1m.id.clone(),
+                    });
+                }
+            }
         }
     }
     steps
@@ -395,6 +411,23 @@ mod tests {
                 [MemberMergeStep::Move {
                     member_id: "m2".into()
                 }]
+            );
+        }
+
+        #[test]
+        fn carries_the_captaincy_over_to_the_kept_membership() {
+            let kept = make_member("m1", "t1", false);
+            let captain = with(make_member("m2", "t1", false), |m| m.captain = Some(true));
+            assert_eq!(
+                plan_member_merge(&[kept], &[captain]),
+                [
+                    MemberMergeStep::Delete {
+                        member_id: "m2".into()
+                    },
+                    MemberMergeStep::MakeCaptain {
+                        member_id: "m1".into()
+                    },
+                ]
             );
         }
 

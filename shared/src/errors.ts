@@ -187,6 +187,7 @@ const USER_MESSAGE_BY_ERROR_CODE: Record<string, string> = {
   'intrusion.origin_forbidden': 'This action is not available from here.',
   'intrusion.suspicious_request': 'This page is not available.',
 
+  'member.already_accepted': 'This member has already been accepted.',
   'member.already_captain': 'This member is already the captain.',
   'member.already_on_other_team':
     'This person is already on another team for this season.',

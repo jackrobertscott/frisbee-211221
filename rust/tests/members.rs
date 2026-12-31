@@ -7,8 +7,8 @@ use common::actors::{
 };
 use common::{TestServer, assert_match};
 use frisbee::db::{Filter, Patch};
-use frisbee::shared::schemas::{Member, User, UserEmail};
-use frisbee::tables::{MEMBER, USER};
+use frisbee::shared::schemas::{Member, Team, User, UserEmail};
+use frisbee::tables::{MEMBER, TEAM, USER};
 use frisbee::utils::random::{generate_id, random_string};
 use serde_json::{Value, json};
 
@@ -927,5 +927,160 @@ mod member_remove {
         assert_eq!(withdraw.status, 403);
         assert_eq!(withdraw.body["errorCode"], "auth.team_required");
         assert!(maybe_member(&server, &id(&request)).await.is_some());
+    }
+}
+
+/// Two requests at once must not both pass a check only one of them should.
+mod simultaneous_requests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_double_tapped_join_request_creates_one_membership() {
+        let server = TestServer::start().await;
+        let Setup {
+            admin,
+            season,
+            team,
+            ..
+        } = setup_team(&server, true).await;
+        let other = create_team(&server, &admin, &id(&season), "Other", json!({})).await;
+        let actor = sign_up(&server, SignUp::default()).await;
+        let (a, b) = tokio::join!(
+            server.post_as("/MemberRequestCreate", team["id"].clone(), &actor.token),
+            server.post_as("/MemberRequestCreate", other["id"].clone(), &actor.token),
+        );
+        let mut statuses = [a.status, b.status];
+        statuses.sort();
+        assert_eq!(statuses, [200, 409]);
+        let count = MEMBER
+            .count(server.db(), Member::USER_ID.eq(&actor.user_id))
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn two_captain_changes_leave_one_captain() {
+        let server = TestServer::start().await;
+        let Setup { admin, team, .. } = setup_team(&server, true).await;
+        let (_, first) = confirmed_player(&server, &admin, &id(&team)).await;
+        let (_, second) = confirmed_player(&server, &admin, &id(&team)).await;
+        let (a, b) = tokio::join!(
+            server.post_as("/MemberSetCaptain", json!(first.id), &admin.token),
+            server.post_as("/MemberSetCaptain", json!(second.id), &admin.token),
+        );
+        assert_eq!([a.status, b.status], [200, 200]);
+        let captains = MEMBER
+            .count(
+                server.db(),
+                Member::TEAM_ID
+                    .eq(id(&team))
+                    .and_also(Member::CAPTAIN.eq(true)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(captains, 1);
+    }
+
+    #[tokio::test]
+    async fn declining_a_member_someone_else_accepted_keeps_them() {
+        let server = TestServer::start().await;
+        let Setup {
+            admin,
+            team,
+            captain,
+            ..
+        } = setup_team(&server, true).await;
+        let (_, member) = confirmed_player(&server, &admin, &id(&team)).await;
+        let response = server
+            .post_as(
+                "/MemberAcceptOrDecline",
+                json!({"memberId": member.id, "accept": false}),
+                &captain.token,
+            )
+            .await;
+        assert_eq!(response.status, 409);
+        assert_eq!(response.body["errorCode"], "member.already_accepted");
+        assert!(maybe_member(&server, &member.id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_membership_of_a_deleted_team_does_not_stop_a_new_request() {
+        let server = TestServer::start().await;
+        let Setup {
+            admin,
+            season,
+            team,
+            ..
+        } = setup_team(&server, true).await;
+        let gone = create_team(&server, &admin, &id(&season), "Gone", json!({})).await;
+        let (actor, _) = confirmed_player(&server, &admin, &id(&gone)).await;
+        TEAM.delete_one(server.db(), Team::ID.eq(id(&gone)))
+            .await
+            .unwrap();
+        // signing in still works, with no team
+        let current = server
+            .post_as(
+                "/SecurityCurrent",
+                json!({"seasonId": season["id"]}),
+                &actor.token,
+            )
+            .await;
+        assert_eq!(current.status, 200, "{}", current.body);
+        assert!(current.body["auth"].get("team").is_none());
+        let request = server
+            .post_as("/MemberRequestCreate", team["id"].clone(), &actor.token)
+            .await;
+        assert_eq!(request.status, 200, "{}", request.body);
+        let count = MEMBER
+            .count(server.db(), Member::USER_ID.eq(&actor.user_id))
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn adding_a_member_does_not_confirm_them_on_a_second_team() {
+        let server = TestServer::start().await;
+        let Setup {
+            admin,
+            season,
+            team,
+            ..
+        } = setup_team(&server, true).await;
+        let other = create_team(&server, &admin, &id(&season), "Other", json!({})).await;
+        let (actor, _) = confirmed_player(&server, &admin, &id(&team)).await;
+        // what merging two accounts can leave behind
+        let pending = MEMBER
+            .create_one(
+                server.db(),
+                json!({
+                    "userId": actor.user_id,
+                    "seasonId": season["id"],
+                    "teamId": other["id"],
+                    "pending": true,
+                }),
+            )
+            .await
+            .unwrap();
+        let response = server
+            .post_as(
+                "/MemberCreate",
+                json!({"teamId": other["id"], "email": actor.email}),
+                &admin.token,
+            )
+            .await;
+        assert_eq!(response.status, 409);
+        assert_eq!(response.body["errorCode"], "member.already_on_other_team");
+        let accept = server
+            .post_as(
+                "/MemberAcceptOrDecline",
+                json!({"memberId": pending.id, "accept": true}),
+                &admin.token,
+            )
+            .await;
+        assert_eq!(accept.status, 409);
+        assert_eq!(accept.body["errorCode"], "member.already_on_other_team");
+        assert!(get_member(&server, &pending.id).await.pending);
     }
 }

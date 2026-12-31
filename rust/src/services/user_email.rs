@@ -7,14 +7,15 @@ use crate::db::{Db, Patch};
 use crate::js;
 use crate::log;
 use crate::shared::errors::{
-    AppResult, ErrorOptions, bad_request_error, conflict_error, not_found_error,
+    AppError, AppResult, ErrorOptions, bad_request_error, conflict_error, not_found_error,
 };
-use crate::shared::schemas::{AttemptKind, User, UserEmail};
+use crate::shared::schemas::{AttemptKind, Member, User, UserEmail};
 use crate::shared::utils::regex as shared_regex;
-use crate::tables::USER;
+use crate::tables::{MEMBER, USER};
 use crate::utils::html;
 use crate::utils::mail::MailMessage;
 use crate::utils::random::random_string;
+use rusqlite::Connection;
 use serde_json::{Map, Value};
 
 const CODE_EXPIRED_MESSAGE: &str = "Your code has expired. A new code has been sent to your email.";
@@ -102,9 +103,56 @@ pub fn sanitize(emails: Option<&Value>) -> Vec<Value> {
 
 /// `userEmail.maybeUser(email)`: the user with this email (case-insensitive).
 pub async fn maybe_user(db: &Db, email: &str) -> AppResult<Option<User>> {
+    let email = email.to_string();
+    db.call(move |c| maybe_user_tx(c, &email)).await
+}
+
+/// [`maybe_user`] on an open connection. Inserting an email checks for its
+/// owner in the same transaction, so two accounts can't both take it.
+pub fn maybe_user_tx(c: &Connection, email: &str) -> AppResult<Option<User>> {
     let value = js::trim(email).to_string();
-    USER.maybe_one(db, User::EMAILS.any(UserEmail::VALUE.eq_ci(value)))
-        .await
+    USER.tx(c)
+        .maybe_one(&User::EMAILS.any(UserEmail::VALUE.eq_ci(value)))
+}
+
+/// The conflict for a new account whose email is taken.
+pub fn already_exists(email: &str) -> AppError {
+    conflict_error(
+        format!("User already exists with email \"{email}\"."),
+        ErrorOptions::code("user.email_exists"),
+    )
+}
+
+/// Creates a user from a validated `body`, unless `email` is already in use.
+pub async fn create_user(db: &Db, email: String, body: Value) -> AppResult<User> {
+    db.transaction(move |c| {
+        if maybe_user_tx(c, &email)?.is_some() {
+            return Err(already_exists(&email));
+        }
+        USER.tx(c).create_one(body)
+    })
+    .await
+}
+
+/// Takes back an account whose first code could not be sent, so the person can
+/// sign up again. Keeps it when it has been used in the meantime.
+pub async fn undo_create_user(db: &Db, created: &User) -> AppResult<()> {
+    let user_id = created.id.clone();
+    let codes: Vec<String> = created.emails.iter().map(|e| e.code.clone()).collect();
+    db.transaction(move |c| {
+        let Some(user) = USER.tx(c).maybe_one(&User::ID.eq(&user_id))? else {
+            return Ok(());
+        };
+        let untouched = user.password.is_none()
+            && user.emails.iter().map(|e| &e.code).eq(codes.iter())
+            && user.emails.iter().all(|e| !e.verified)
+            && MEMBER.tx(c).count(&Member::USER_ID.eq(&user_id))? == 0;
+        if untouched {
+            USER.tx(c).delete_one(&User::ID.eq(&user_id))?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// `userEmail.create(email, primary, code)`: a new unverified email whose
@@ -141,89 +189,163 @@ pub fn get<'a>(user: &'a User, email: &str) -> Option<&'a UserEmail> {
         .find(|item| shared_regex::equals_ci(email, &item.value))
 }
 
-async fn save_emails(db: &Db, user: &User, emails: Vec<UserEmail>) -> AppResult<User> {
-    USER.update_one(
-        db,
-        User::ID.eq(&user.id),
-        Patch::new().set_list(&User::EMAILS, &emails),
-    )
+/// Replaces the user's emails with `edit`'s result. The whole list is stored
+/// at once, so `edit` works on the latest user, read in the same transaction.
+async fn edit_emails(
+    db: &Db,
+    user: &User,
+    edit: impl FnOnce(&Connection, &User) -> AppResult<Vec<UserEmail>> + Send + 'static,
+) -> AppResult<User> {
+    let user_id = user.id.clone();
+    db.transaction(move |c| {
+        let user = USER.tx(c).get_one(&User::ID.eq(&user_id))?;
+        let emails = edit(c, &user)?;
+        USER.tx(c).update_one(
+            &User::ID.eq(&user_id),
+            &Patch::new().set_list(&User::EMAILS, &emails),
+        )
+    })
     .await
 }
 
+/// Fails when this user or another one already has the email.
+fn assert_email_unused(c: &Connection, user: &User, email: &str) -> AppResult<()> {
+    let message = if get(user, email).is_some() {
+        "Email already exists on this user."
+    } else if maybe_user_tx(c, email)?.is_some() {
+        "Another account already has this email."
+    } else {
+        return Ok(());
+    };
+    Err(conflict_error(
+        message,
+        ErrorOptions::code("user.email_exists"),
+    ))
+}
+
 /// `userEmail.add(user, email)`: adds an unverified email and sends its code.
-pub async fn add(state: &AppState, user: &User, email: &str) -> AppResult<User> {
+/// `authorize` runs in the transaction that adds it. The email is added before
+/// the code is sent, so a request that loses the email to another one never
+/// sends a code that can't work.
+pub async fn add(
+    state: &AppState,
+    user: &User,
+    email: &str,
+    authorize: impl FnOnce(&Connection) -> AppResult<()> + Send + 'static,
+) -> AppResult<User> {
     let value = assert_value_valid(email)?;
-    if get(user, &value).is_some() {
-        return Err(conflict_error(
-            "Email already exists on this user.",
-            ErrorOptions::code("user.email_exists"),
-        ));
+    let code = new_code();
+    let item = create(&state.config.jwt_secret, &value, false, Some(&code))?;
+    let added = item.clone();
+    let next = edit_emails(&state.db, user, move |c, user| {
+        authorize(c)?;
+        assert_email_unused(c, user, &added.value)?;
+        let mut emails = user.emails.clone();
+        emails.push(added);
+        Ok(emails)
+    })
+    .await?;
+    if let Err(error) = deliver_code(state, &value, &user.first_name, "Verify Email", &code).await {
+        // take it back so adding it can be retried, unless it is in use by now
+        edit_emails(&state.db, user, move |_, user| {
+            let mut emails = user.emails.clone();
+            if emails.len() > 1 {
+                emails.retain(|email| email.verified || email.code != item.code);
+            }
+            if !emails.iter().any(|email| email.primary)
+                && let Some(first) = emails.first_mut()
+            {
+                first.primary = true;
+            }
+            Ok(emails)
+        })
+        .await?;
+        return Err(error);
     }
-    if maybe_user(&state.db, &value).await?.is_some() {
-        return Err(conflict_error(
-            "Another account already has this email.",
-            ErrorOptions::code("user.email_exists"),
-        ));
-    }
-    let mut item = create(&state.config.jwt_secret, &value, false, None)?;
-    let raw_code = code_send(state, &item.value, &user.first_name, "Verify Email").await?;
-    item.code = hash::digest(&state.config.jwt_secret, &normalize_code(&raw_code));
-    let mut emails = user.emails.clone();
-    emails.push(item);
-    save_emails(&state.db, user, emails).await
+    Ok(next)
 }
 
 /// `userEmail.remove(user, email)`: keeps at least one email and moves
 /// primary to the next one when the primary is removed.
 pub async fn remove(db: &Db, user: &User, email: &str) -> AppResult<User> {
-    let mut emails = user.emails.clone();
-    let index = require_email_index(user, email)?;
-    if emails.len() <= 1 {
-        return Err(bad_request_error(
-            "User must retain at least one email.",
-            ErrorOptions::code("user.email_required"),
-        ));
-    }
-    let was_primary = emails[index].primary;
-    emails.remove(index);
-    if was_primary && !emails.is_empty() && !emails.iter().any(|e| e.primary) {
-        emails[0].primary = true;
-    }
-    save_emails(db, user, emails).await
+    let email = email.to_string();
+    edit_emails(db, user, move |_, user| {
+        let mut emails = user.emails.clone();
+        let index = require_email_index(user, &email)?;
+        if emails.len() <= 1 {
+            return Err(bad_request_error(
+                "User must retain at least one email.",
+                ErrorOptions::code("user.email_required"),
+            ));
+        }
+        let was_primary = emails[index].primary;
+        emails.remove(index);
+        if was_primary && !emails.iter().any(|e| e.primary) {
+            emails[0].primary = true;
+        }
+        Ok(emails)
+    })
+    .await
 }
 
 /// `userEmail.verify(user, email)`: marks it verified and replaces the used
-/// code so it cannot be replayed within its expiry window.
-pub async fn verify(state: &AppState, user: &User, email: &str) -> AppResult<User> {
-    let mut emails = user.emails.clone();
-    let index = require_email_index(user, email)?;
-    emails[index].verified = true;
-    emails[index].code = hash::digest(&state.config.jwt_secret, &random_string(32));
-    save_emails(&state.db, user, emails).await
+/// code so it cannot be replayed within its expiry window. `user` is the
+/// record the submitted code was checked against: when the code was used or
+/// replaced since, this fails and changes nothing. Also stores `password`, an
+/// already hashed new password, when given.
+pub async fn verify(
+    state: &AppState,
+    user: &User,
+    email: &str,
+    password: Option<String>,
+) -> AppResult<User> {
+    let email = email.to_string();
+    let checked_code = user.emails[require_email_index(user, &email)?].code.clone();
+    let used_code = hash::digest(&state.config.jwt_secret, &random_string(32));
+    let user_id = user.id.clone();
+    state
+        .db
+        .transaction(move |c| {
+            let user = USER.tx(c).get_one(&User::ID.eq(&user_id))?;
+            let mut emails = user.emails.clone();
+            let index = require_email_index(&user, &email)?;
+            if emails[index].code != checked_code {
+                return Err(code_invalid());
+            }
+            emails[index].verified = true;
+            emails[index].code = used_code;
+            let mut patch = Patch::new().set_list(&User::EMAILS, &emails);
+            if let Some(password) = password {
+                patch = patch.set(User::PASSWORD, password);
+            }
+            USER.tx(c).update_one(&User::ID.eq(&user_id), &patch)
+        })
+        .await
 }
 
 /// `userEmail.verifiedSet(user, email, verified)`.
 pub async fn verified_set(db: &Db, user: &User, email: &str, verified: bool) -> AppResult<User> {
-    let mut emails = user.emails.clone();
-    let index = require_email_index(user, email)?;
-    emails[index].verified = verified;
-    save_emails(db, user, emails).await
+    let email = email.to_string();
+    edit_emails(db, user, move |_, user| {
+        let mut emails = user.emails.clone();
+        emails[require_email_index(user, &email)?].verified = verified;
+        Ok(emails)
+    })
+    .await
 }
 
 /// `userEmail.primarySet(user, email)`.
 pub async fn primary_set(db: &Db, user: &User, email: &str) -> AppResult<User> {
-    let index = require_email_index(user, email)?;
-    let mut emails: Vec<UserEmail> = user
-        .emails
-        .iter()
-        .cloned()
-        .map(|e| UserEmail {
-            primary: false,
-            ..e
-        })
-        .collect();
-    emails[index].primary = true;
-    save_emails(db, user, emails).await
+    let email = email.to_string();
+    edit_emails(db, user, move |_, user| {
+        let index = require_email_index(user, &email)?;
+        let mut emails = user.emails.clone();
+        for (i, item) in emails.iter_mut().enumerate() {
+            item.primary = i == index;
+        }
+        Ok(emails)
+    })
+    .await
 }
 
 /// `userEmail.codeSendSave(user, email, subject)`.
@@ -255,7 +377,24 @@ pub async fn code_send(
     first_name: &str,
     subject: &str,
 ) -> AppResult<String> {
-    let code = normalize_code(&random_string(8));
+    let code = new_code();
+    deliver_code(state, email, first_name, subject, &code).await?;
+    Ok(code)
+}
+
+/// A random security code.
+pub fn new_code() -> String {
+    normalize_code(&random_string(8))
+}
+
+/// Sends `code` the way [`code_send`] does.
+pub async fn deliver_code(
+    state: &AppState,
+    email: &str,
+    first_name: &str,
+    subject: &str,
+    code: &str,
+) -> AppResult<()> {
     let code_sliced = format!("{}-{}", &code[..4], &code[4..8]);
     if !state.config.is_production {
         log::log(format!(
@@ -266,7 +405,7 @@ pub async fn code_send(
             email: email.into(),
             code: code_sliced,
         });
-        return Ok(code);
+        return Ok(());
     }
     state
         .mailer
@@ -276,17 +415,29 @@ pub async fn code_send(
             html: Some(code_email_html(first_name, &code_sliced)),
             ..Default::default()
         })
-        .await?;
-    Ok(code)
+        .await
+        .map(|_| ())
 }
 
 /// `userEmail.codeSave(user, email, code)`.
 pub async fn code_save(state: &AppState, user: &User, email: &str, code: &str) -> AppResult<User> {
-    let mut emails = user.emails.clone();
-    let index = require_email_index(user, email)?;
-    emails[index].code = hash::digest(&state.config.jwt_secret, &normalize_code(code));
-    emails[index].created_on = js::date::now_iso();
-    save_emails(&state.db, user, emails).await
+    let email = email.to_string();
+    let code = hash::digest(&state.config.jwt_secret, &normalize_code(code));
+    edit_emails(&state.db, user, move |_, user| {
+        let index = require_email_index(user, &email)?;
+        let mut emails = user.emails.clone();
+        emails[index].code = code;
+        emails[index].created_on = js::date::now_iso();
+        Ok(emails)
+    })
+    .await
+}
+
+fn code_invalid() -> AppError {
+    bad_request_error(
+        "Code is incorrect.",
+        ErrorOptions::code("user.code_invalid"),
+    )
 }
 
 /// `userEmail.isCodeEqual(user, email, code)`: hashed codes compare by
@@ -308,6 +459,58 @@ pub fn is_code_expired(user: &User, email: &str) -> AppResult<bool> {
         .is_some_and(|created| js::date::now_ms() > created + CODE_TTL_MS))
 }
 
+/// Replaces and sends the expired code on `user`. Does nothing when another
+/// request already replaced it, so the code that one sent keeps working.
+async fn replace_expired_code(
+    state: &AppState,
+    user: &User,
+    email: &str,
+    subject: &str,
+) -> AppResult<()> {
+    let expired = user.emails[require_email_index(user, email)?].clone();
+    let code = new_code();
+    let mut replacement = expired.clone();
+    replacement.code = hash::digest(&state.config.jwt_secret, &code);
+    replacement.created_on = js::date::now_iso();
+    if !swap_code(state, user, &expired, &replacement).await? {
+        return Ok(());
+    }
+    if let Err(error) = deliver_code(state, email, &user.first_name, subject, &code).await {
+        // the expired code can then be used again to ask for another
+        swap_code(state, user, &replacement, &expired).await?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Replaces `from`'s code with `to`'s and returns true, or does nothing when
+/// the stored code is no longer `from`'s.
+async fn swap_code(
+    state: &AppState,
+    user: &User,
+    from: &UserEmail,
+    to: &UserEmail,
+) -> AppResult<bool> {
+    let (user_id, from, to) = (user.id.clone(), from.clone(), to.clone());
+    state
+        .db
+        .transaction(move |c| {
+            let user = USER.tx(c).get_one(&User::ID.eq(&user_id))?;
+            let mut emails = user.emails;
+            let Some(item) = emails.iter_mut().find(|item| item.code == from.code) else {
+                return Ok(false);
+            };
+            item.code = to.code;
+            item.created_on = to.created_on;
+            USER.tx(c).update_one(
+                &User::ID.eq(&user_id),
+                &Patch::new().set_list(&User::EMAILS, &emails),
+            )?;
+            Ok(true)
+        })
+        .await
+}
+
 /// `userEmail.assertCodeValid(...)`: checks a submitted code. An expired code
 /// costs a delivery attempt and is replaced by a fresh one sent with
 /// `expired_subject`.
@@ -320,14 +523,11 @@ pub async fn assert_code_valid(
     expired_subject: &str,
 ) -> AppResult<()> {
     if !is_code_equal(&state.config.jwt_secret, user, email, code)? {
-        return Err(bad_request_error(
-            "Code is incorrect.",
-            ErrorOptions::code("user.code_invalid"),
-        ));
+        return Err(code_invalid());
     }
     if is_code_expired(user, email)? {
         attempt_limit::consume(&state.db, AttemptKind::Delivery, email, ip).await?;
-        code_send_save(state, user, email, expired_subject).await?;
+        replace_expired_code(state, user, email, expired_subject).await?;
         return Err(bad_request_error(
             CODE_EXPIRED_MESSAGE,
             ErrorOptions::code("user.code_expired"),

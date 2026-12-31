@@ -2,7 +2,7 @@
 //! `shared/src/endpoints/SecurityDef.ts` (`crate::shared::contract::security`).
 
 use crate::auth::{attempt_limit, hash, sessions};
-use crate::db::{Filter, Patch, Query};
+use crate::db::{Db, Filter, Patch, Query};
 use crate::http::endpoint::{Ctx, Endpoint};
 use crate::js;
 use crate::services::auth_payload::{AuthPayload, build_auth_payload};
@@ -12,7 +12,7 @@ use crate::shared::contract::security::{
     SECURITY_STATUS, SECURITY_VERIFY,
 };
 use crate::shared::errors::{
-    AppResult, ErrorOptions, bad_request_error, conflict_error, not_found_error, unauthorized_error,
+    AppResult, ErrorOptions, bad_request_error, not_found_error, unauthorized_error,
 };
 use crate::shared::schemas::{AttemptKind, GenderMatching, Season, Session, User};
 use crate::tables::{SEASON, SESSION, USER};
@@ -120,13 +120,11 @@ async fn current(payload: CurrentPayload, ctx: Ctx) -> AppResult<CurrentResult> 
         season = SEASON.maybe_one(db, Season::ID.eq(last_season_id)).await?;
     }
     if season.is_none() {
-        season = SEASON
-            .maybe_one_sorted(
-                db,
-                Filter::all(),
-                Query::new().sort([Season::CREATED_ON.desc()]),
-            )
-            .await?;
+        // a hidden season is only a last resort
+        season = newest_season(db, Season::IS_HIDDEN.ne(true)).await?;
+    }
+    if season.is_none() {
+        season = newest_season(db, Filter::all()).await?;
     }
     let Some(season) = season else {
         return Err(not_found_error(
@@ -141,6 +139,12 @@ async fn current(payload: CurrentPayload, ctx: Ctx) -> AppResult<CurrentResult> 
         None => None,
     };
     Ok(CurrentResult { season, auth })
+}
+
+async fn newest_season(db: &Db, filter: Filter) -> AppResult<Option<Season>> {
+    SEASON
+        .maybe_one_sorted(db, filter, Query::new().sort([Season::CREATED_ON.desc()]))
+        .await
 }
 
 async fn status(payload: StatusPayload, ctx: Ctx) -> AppResult<StatusResult> {
@@ -202,32 +206,33 @@ async fn sign_up(payload: SignUpPayload, ctx: Ctx) -> AppResult<AuthPayload> {
         ));
     }
     if user_email::maybe_user(db, &payload.email).await?.is_some() {
-        return Err(conflict_error(
-            format!("User already exists with email \"{}\".", payload.email),
-            ErrorOptions::code("user.email_exists"),
-        ));
+        return Err(user_email::already_exists(&payload.email));
     }
     attempt_limit::consume(db, AttemptKind::Delivery, &payload.email, &ctx.client_ip()).await?;
-    let code = user_email::code_send(
+    let code = user_email::new_code();
+    let email = user_email::create(&ctx.config().jwt_secret, &payload.email, true, Some(&code))?;
+    let body = json!({
+        "lastName": payload.last_name,
+        "genderMatching": payload.gender_matching,
+        "firstName": payload.first_name,
+        "termsAccepted": payload.terms_accepted,
+        "emails": [email],
+    });
+    // created before the code is sent, so when two sign ups race for an email
+    // only the winner sends a code
+    let user = user_email::create_user(db, payload.email.clone(), body).await?;
+    if let Err(error) = user_email::deliver_code(
         &ctx.state,
         &payload.email,
         &payload.first_name,
         "Verify Email",
+        &code,
     )
-    .await?;
-    let email = user_email::create(&ctx.config().jwt_secret, &payload.email, true, Some(&code))?;
-    let user: User = USER
-        .create_one(
-            db,
-            json!({
-                "lastName": payload.last_name,
-                "genderMatching": payload.gender_matching,
-                "firstName": payload.first_name,
-                "termsAccepted": payload.terms_accepted,
-                "emails": [email],
-            }),
-        )
-        .await?;
+    .await
+    {
+        user_email::undo_create_user(db, &user).await?;
+        return Err(error);
+    }
     let session =
         sessions::create_user_session(db, ctx.config(), &user, payload.user_agent.as_deref())
             .await?;
@@ -248,7 +253,7 @@ async fn verify(payload: VerifyPayload, ctx: Ctx) -> AppResult<AuthPayload> {
     let ip = ctx.client_ip();
     let email = payload.email;
     attempt_limit::consume(db, AttemptKind::Verify, &email, &ip).await?;
-    let Some(mut user) = user_email::maybe_user(db, &email).await? else {
+    let Some(user) = user_email::maybe_user(db, &email).await? else {
         return Err(bad_request_error(
             "Code is incorrect.",
             ErrorOptions::code("user.code_invalid"),
@@ -270,18 +275,13 @@ async fn verify(payload: VerifyPayload, ctx: Ctx) -> AppResult<AuthPayload> {
     )
     .await?;
     let password_changed = !js::trim(&payload.new_password).is_empty() || !has_password;
-    if password_changed {
+    let password = if password_changed {
         hash::assert_new_password_valid(&payload.new_password)?;
-        let password = hash::encrypt_async(payload.new_password).await?;
-        user = USER
-            .update_one(
-                db,
-                User::ID.eq(&user.id),
-                Patch::new().set(User::PASSWORD, password),
-            )
-            .await?;
-    }
-    let user = user_email::verify(&ctx.state, &user, &email).await?;
+        Some(hash::encrypt_async(payload.new_password).await?)
+    } else {
+        None
+    };
+    let user = user_email::verify(&ctx.state, &user, &email, password).await?;
     attempt_limit::reset(db, AttemptKind::Verify, &email, &ip).await?;
     // a reset proves control of the email, so sign out everywhere else
     if password_changed {

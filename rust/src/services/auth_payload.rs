@@ -1,6 +1,6 @@
 //! Port of `server/src/services/authPayload.ts`.
 
-use crate::db::{Db, Patch};
+use crate::db::{Db, Patch, Query};
 use crate::services::user_fields::select_safe_user_fields;
 use crate::shared::errors::AppResult;
 use crate::shared::schemas::{Member, Season, Session, Team, User, UserSafe};
@@ -30,17 +30,22 @@ pub async fn build_auth_payload(
     let mut team = None;
     if let Some(season_id) = season_id.filter(|id| !id.is_empty()) {
         let season = SEASON.get_one(db, Season::ID.eq(season_id)).await?;
-        let member = MEMBER
-            .maybe_one(
+        let members = MEMBER
+            .get_many(
                 db,
                 Member::USER_ID
                     .eq(&user.id)
                     .and_also(Member::SEASON_ID.eq(season_id))
                     .and_also(Member::PENDING.eq(false)),
+                Query::new(),
             )
             .await?;
-        if let Some(member) = member {
-            team = Some(TEAM.get_one(db, Team::ID.eq(&member.team_id)).await?);
+        // skip memberships left behind by a deleted team
+        for member in members {
+            team = TEAM.maybe_one(db, Team::ID.eq(&member.team_id)).await?;
+            if team.is_some() {
+                break;
+            }
         }
         if user.last_season_id.as_deref() != Some(season.id.as_str()) {
             user = USER
