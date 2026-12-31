@@ -26,9 +26,18 @@ const isMissingRecord = (error: ReturnType<typeof toAppError>) => {
  * other missing record (e.g. a fixture someone else just deleted) only needs
  * its error message, so the user stays where they are.
  */
-const leaveDeletedSeason = async (seasonId: string, token?: string) => {
-  const {season} = await $SecurityCurrent.fetch({seasonId}, token)
-  if (season.id === seasonId) return
+const leaveDeletedSeason = async (seasonId: string) => {
+  // sent without the token: signed in, the check would also record this
+  // season as the user's last one
+  const exists = await $SecurityCurrent.fetch({seasonId}).then(
+    ({season}) => season.id === seasonId,
+    (error) => {
+      // there are no seasons left at all
+      if (toAppError(error).errorCode === 'season.not_found') return false
+      throw error
+    },
+  )
+  if (exists) return
   storage.remove(SEASON_STORAGE_KEY)
   window.location.replace('/')
 }
@@ -84,9 +93,7 @@ export const useEndpoint = <
             auth.invalidate()
           }
           if (isMissingRecord(appError) && auth.season)
-            leaveDeletedSeason(auth.season.id, auth.current?.token).catch(
-              () => undefined,
-            )
+            leaveDeletedSeason(auth.season.id).catch(() => undefined)
           toast.error(getUserErrorMessage(appError))
           throw appError
         } finally {
