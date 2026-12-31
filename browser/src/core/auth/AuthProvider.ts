@@ -25,10 +25,16 @@ export const AuthProvider: FC<{children: ReactNode}> = ({children}) => {
     current?.session?.expiresOn !== undefined &&
     new Date(current.session.expiresOn).valueOf() <= Date.now()
   // Repeat visits open straight away on what this device last saw, while the
-  // latest loads. Admins wait for it, so they never edit an old season.
-  const [loaded, loadedSet] = useState(
-    () => !!season && !currentSessionExpired && !current?.user.admin,
+  // latest loads. Admins wait for it, so they never edit an old season. So does
+  // anyone who just switched season, as the stored team is from the last one.
+  const [opensEarly] = useState(
+    () =>
+      !!season &&
+      !currentSessionExpired &&
+      !current?.user.admin &&
+      (!current || current.user.lastSeasonId === season.id),
   )
+  const [refreshed, refreshedSet] = useState(false)
   const currentRef = useRef(current)
   currentRef.current = current
   const seasonRef = useRef(season)
@@ -50,20 +56,28 @@ export const AuthProvider: FC<{children: ReactNode}> = ({children}) => {
       .then((data) => {
         // keep whatever the person changed while this was loading
         if (seasonRef.current === season) seasonSet(data.season)
-        if (token && currentRef.current !== current) return
-        if (data.auth) currentSet(digestAuthPayload(data.auth))
-        else if (token) invalidate()
+        // someone else signed in, or this person signed out
+        if (token && currentRef.current?.token !== token) return
+        if (!data.auth) {
+          if (token) invalidate()
+        } else if (currentRef.current === current)
+          currentSet(digestAuthPayload(data.auth))
       })
       .catch((error) => {
-        if (currentRef.current !== current) return
-        if (token && hasStatusCode(error, 401)) invalidate()
+        if (
+          token &&
+          currentRef.current?.token === token &&
+          hasStatusCode(error, 401)
+        )
+          invalidate()
       })
-      .finally(() => loadedSet(true))
+      .finally(() => refreshedSet(true))
   }, [])
   return $(AuthContext.Provider, {
     children,
     value: {
-      loaded,
+      loaded: opensEarly || refreshed,
+      refreshed,
       season,
       current,
       login: (data) => currentSet(digestAuthPayload(data)),

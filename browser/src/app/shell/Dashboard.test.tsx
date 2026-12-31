@@ -73,6 +73,20 @@ describe('Dashboard', () => {
     expect(await screen.findByRole('dialog', {name: 'Join a team'})).toBeInTheDocument()
   })
 
+  it('holds dialogs back until the latest session has arrived', async () => {
+    const season = makeSeason()
+    dashboardServer([season])
+    const {user} = renderScreen(<Dashboard />, {
+      path: '/fixtures',
+      auth: makeAuth(),
+      context: {season, refreshed: false},
+    })
+    await screen.findByText('No fixtures yet')
+    await user.click(screen.getByRole('button', {name: 'Join a team'}))
+    await new Promise((r) => setTimeout(r, 50))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
   it('lets signed in players log out from the account menu', async () => {
     const season = makeSeason()
     const team = makeTeam({seasonId: season.id, name: 'Red Rockets'})

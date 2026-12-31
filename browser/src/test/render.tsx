@@ -28,6 +28,7 @@ export const makeAuthContext = (
   patch: Partial<TAuthContext> = {},
 ): TAuthContext => ({
   loaded: true,
+  refreshed: true,
   season: makeSeason(),
   current: auth,
   login: vi.fn(),

@@ -14,9 +14,9 @@ import {
   Text,
 } from '@ui'
 import {Flag, ListOrdered, Medal, Pencil, Trophy} from 'lucide-react'
-import {type ReactNode, Suspense, useMemo, useState} from 'react'
+import {type ReactNode, useMemo, useState} from 'react'
 import {useAuth} from '../../core/auth/useAuth'
-import {lazyPart} from '../../core/lazyPart'
+import {lazyPart, WhenOpened} from '../../core/lazyPart'
 import {
   byLadder,
   formatRatioPercent,
@@ -261,8 +261,8 @@ export function LadderPage() {
         </Card>
       )}
 
-      <Suspense fallback={null}>
-        {season && canSeason && (
+      {season && canSeason && (
+        <WhenOpened open={finalsOpen}>
           <FinalResultsDialog
             open={finalsOpen}
             onOpenChange={finalsOpenSet}
@@ -274,8 +274,10 @@ export function LadderPage() {
               finalsOpenSet(false)
             }}
           />
-        )}
-        {canFixture && (
+        </WhenOpened>
+      )}
+      {canFixture && (
+        <WhenOpened open={!!editing}>
           <TallyDialog
             fixture={editing}
             onClose={() => editingSet(undefined)}
@@ -284,8 +286,8 @@ export function LadderPage() {
               competition.reload()
             }}
           />
-        )}
-      </Suspense>
+        </WhenOpened>
+      )}
     </div>
   )
 }

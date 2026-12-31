@@ -1,4 +1,5 @@
 import {authPoint} from '@shared/auth/authAccess'
+import {useState} from 'react'
 import {TEndpointOutput} from '../../core/endpoints/createEndpoint'
 import {useAuth} from '../../core/auth/useAuth'
 import {$FeatureCompetitionLoad} from '../../core/endpoints/Feature'
@@ -12,6 +13,9 @@ export type TCompetition = TEndpointOutput<
 >
 
 const COMPETITION_STORAGE_KEY = 'frisbee.competition'
+
+/** Counts requests, so an older response never replaces a newer one. */
+let latestRequest = 0
 
 interface TStoredCompetition {
   seasonId: string
@@ -36,16 +40,23 @@ export const useCompetition = (
     const stored = storage.get<TStoredCompetition>(COMPETITION_STORAGE_KEY)
     return stored?.seasonId === seasonId ? stored?.data : undefined
   }
-  return useLoad<TCompetition>(
+  const [stored] = useState(readStored)
+  const competition = useLoad<TCompetition>(
     async () => {
       if (!seasonId) return {teams: [], fixtures: []}
+      const request = ++latestRequest
       const previous = readStored()
       const data = await $load.fetch({seasonId})
-      storage.set(COMPETITION_STORAGE_KEY, {seasonId, data})
+      if (request === latestRequest)
+        storage.set(COMPETITION_STORAGE_KEY, {seasonId, data})
       onLoad?.(data, previous)
       return data
     },
     [seasonId, shell.version],
-    readStored,
+    () => stored,
   )
+  // someone given edit access since their last visit waits for the latest too
+  if (canEdit && stored && competition.data === stored)
+    return {...competition, data: undefined}
+  return competition
 }

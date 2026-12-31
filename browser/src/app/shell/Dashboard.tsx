@@ -212,6 +212,7 @@ function SectionNav({pages, current}: {pages: TPage[]; current: string}) {
         size="sm"
         leading={<Megaphone />}
         onClick={shell.reportScore}
+        loading={shell.reportWaiting}
         aria-label="Report score"
         className="fr-nav__report"
       >

@@ -20,9 +20,9 @@ import {
   Share2,
   WandSparkles,
 } from 'lucide-react'
-import {Suspense, useState} from 'react'
+import {useState} from 'react'
 import {useAuth} from '../../core/auth/useAuth'
-import {lazyPart} from '../../core/lazyPart'
+import {lazyPart, WhenOpened} from '../../core/lazyPart'
 import {navigate} from '../../core/router/navigate'
 import {FixtureGames, fixtureLayout} from './FixtureGames'
 import './fixtures.css'
@@ -219,38 +219,44 @@ export function FixturesPage() {
       )}
 
       {isAdmin && seasonId && (
-        <Suspense fallback={null}>
-          <FixtureEditDialog
-            fixture={editing}
-            teams={teams}
-            onClose={() => editingSet(null)}
-            onDone={() => {
-              editingSet(null)
-              done()
-            }}
-          />
-          <FixtureGenerateDialog
-            open={generating}
-            onOpenChange={generatingSet}
-            seasonId={seasonId}
-            teams={teams}
-            fixtures={fixtures}
-            onDone={() => {
-              generatingSet(false)
-              done()
-            }}
-          />
-          <FixtureAdjustDialog
-            open={adjusting}
-            onOpenChange={adjustingSet}
-            fixtures={fixtures}
-            seasonId={seasonId}
-            onDone={() => {
-              adjustingSet(false)
-              done()
-            }}
-          />
-        </Suspense>
+        <>
+          <WhenOpened open={editing !== null}>
+            <FixtureEditDialog
+              fixture={editing}
+              teams={teams}
+              onClose={() => editingSet(null)}
+              onDone={() => {
+                editingSet(null)
+                done()
+              }}
+            />
+          </WhenOpened>
+          <WhenOpened open={generating}>
+            <FixtureGenerateDialog
+              open={generating}
+              onOpenChange={generatingSet}
+              seasonId={seasonId}
+              teams={teams}
+              fixtures={fixtures}
+              onDone={() => {
+                generatingSet(false)
+                done()
+              }}
+            />
+          </WhenOpened>
+          <WhenOpened open={adjusting}>
+            <FixtureAdjustDialog
+              open={adjusting}
+              onOpenChange={adjustingSet}
+              fixtures={fixtures}
+              seasonId={seasonId}
+              onDone={() => {
+                adjustingSet(false)
+                done()
+              }}
+            />
+          </WhenOpened>
+        </>
       )}
     </div>
   )
