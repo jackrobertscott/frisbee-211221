@@ -93,6 +93,14 @@ impl Filter {
         }
     }
 
+    /// Whether this is a plain equality, which an index can answer directly.
+    fn is_lookup(&self) -> bool {
+        matches!(
+            self,
+            Filter::Cmp { op: Op::Eq, .. } | Filter::In { negate: false, .. }
+        )
+    }
+
     /// Renders the filter as SQL against table alias `alias`, pushing bound values.
     pub fn to_sql(&self, alias: &str, params: &mut Vec<SqlValue>) -> String {
         match self {
@@ -177,9 +185,19 @@ impl Filter {
             Filter::Any { child, filter } => {
                 let child_alias = format!("{alias}_{}", child.field);
                 let inner = filter.to_sql(&child_alias, params);
+                if !filter.is_lookup() {
+                    // checks each parent's own rows, so a page of a search
+                    // can stop at its last match
+                    return format!(
+                        "EXISTS (SELECT 1 FROM \"{}\" {child_alias} WHERE {child_alias}.\"{}\" = {alias}.\"id\" AND {inner})",
+                        child.table, child.parent_column
+                    );
+                }
+                // starts from the child's index; EXISTS would make SQLite scan
+                // every parent row
                 format!(
-                    "EXISTS (SELECT 1 FROM \"{}\" {child_alias} WHERE {child_alias}.\"{}\" = {alias}.\"id\" AND {inner})",
-                    child.table, child.parent_column
+                    "{alias}.\"id\" IN (SELECT {child_alias}.\"{}\" FROM \"{}\" {child_alias} WHERE {inner})",
+                    child.parent_column, child.table
                 )
             }
         }

@@ -175,4 +175,27 @@ describe('TeamsPage', () => {
     await waitFor(() => expect(server.payloads('/FeatureDashboardTeamsLoad')).toHaveLength(3))
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
   })
+
+  it('goes back to the last page when its only row is deleted', async () => {
+    const {season, teams} = setup()
+    let count = 26
+    const server = mockServer({
+      '/FeatureDashboardTeamsLoad': () => ({count, teams}),
+      '/TeamDelete': () => {
+        count = 25
+        return undefined
+      },
+    })
+    const {user} = renderScreen(<TeamsPage />, {
+      auth: makeAuth({user: {admin: true}}),
+      context: {season},
+    })
+    await screen.findByText('Red Rockets')
+    await user.click(screen.getByRole('button', {name: /next/i}))
+    await waitFor(() => expect(lastPayload(server)).toMatchObject({skip: 25}))
+    await user.click(await screen.findByText('Red Rockets'))
+    await user.click(await screen.findByRole('button', {name: 'Delete'}))
+    await user.click(await screen.findByRole('button', {name: 'Delete team'}))
+    await waitFor(() => expect(lastPayload(server)).toMatchObject({skip: 0}))
+  })
 })

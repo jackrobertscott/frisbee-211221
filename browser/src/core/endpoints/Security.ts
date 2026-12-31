@@ -21,4 +21,8 @@ export const $SecurityForgot = createEndpoint(SecurityForgotDef)
 
 export const $SecurityVerify = createEndpoint(SecurityVerifyDef)
 
-export const $SecurityLogout = createEndpoint(SecurityLogoutDef)
+export const $SecurityLogout = createEndpoint({
+  ...SecurityLogoutDef,
+  // the page reloads straight after logging out
+  keepalive: true,
+})
