@@ -265,6 +265,16 @@ async fn accept_or_decline(payload: AcceptOrDeclinePayload, ctx: Ctx) -> AppResu
                 None,
             )?;
             if payload.accept {
+                // merged accounts can hold memberships of several teams
+                let elsewhere = take_season_memberships(c, &member.user_id, &member.season_id)?
+                    .iter()
+                    .any(|other| other.team_id != member.team_id && !other.pending);
+                if member.pending && elsewhere {
+                    return Err(conflict_error(
+                        "User is already a member of another team.",
+                        ErrorOptions::code("member.already_on_other_team"),
+                    ));
+                }
                 MEMBER.tx(c).update_one(
                     &Member::ID.eq(&member.id),
                     &Patch::new().set(Member::PENDING, false),

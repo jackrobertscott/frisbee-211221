@@ -1051,7 +1051,7 @@ mod simultaneous_requests {
         let other = create_team(&server, &admin, &id(&season), "Other", json!({})).await;
         let (actor, _) = confirmed_player(&server, &admin, &id(&team)).await;
         // what merging two accounts can leave behind
-        MEMBER
+        let pending = MEMBER
             .create_one(
                 server.db(),
                 json!({
@@ -1072,5 +1072,15 @@ mod simultaneous_requests {
             .await;
         assert_eq!(response.status, 409);
         assert_eq!(response.body["errorCode"], "member.already_on_other_team");
+        let accept = server
+            .post_as(
+                "/MemberAcceptOrDecline",
+                json!({"memberId": pending.id, "accept": true}),
+                &admin.token,
+            )
+            .await;
+        assert_eq!(accept.status, 409);
+        assert_eq!(accept.body["errorCode"], "member.already_on_other_team");
+        assert!(get_member(&server, &pending.id).await.pending);
     }
 }

@@ -9,9 +9,9 @@ use crate::log;
 use crate::shared::errors::{
     AppError, AppResult, ErrorOptions, bad_request_error, conflict_error, not_found_error,
 };
-use crate::shared::schemas::{AttemptKind, User, UserEmail};
+use crate::shared::schemas::{AttemptKind, Member, User, UserEmail};
 use crate::shared::utils::regex as shared_regex;
-use crate::tables::USER;
+use crate::tables::{MEMBER, USER};
 use crate::utils::html;
 use crate::utils::mail::MailMessage;
 use crate::utils::random::random_string;
@@ -134,6 +134,27 @@ pub async fn create_user(db: &Db, email: String, body: Value) -> AppResult<User>
     .await
 }
 
+/// Takes back an account whose first code could not be sent, so the person can
+/// sign up again. Keeps it when it has been used in the meantime.
+pub async fn undo_create_user(db: &Db, created: &User) -> AppResult<()> {
+    let user_id = created.id.clone();
+    let codes: Vec<String> = created.emails.iter().map(|e| e.code.clone()).collect();
+    db.transaction(move |c| {
+        let Some(user) = USER.tx(c).maybe_one(&User::ID.eq(&user_id))? else {
+            return Ok(());
+        };
+        let untouched = user.password.is_none()
+            && user.emails.iter().map(|e| &e.code).eq(codes.iter())
+            && user.emails.iter().all(|e| !e.verified)
+            && MEMBER.tx(c).count(&Member::USER_ID.eq(&user_id))? == 0;
+        if untouched {
+            USER.tx(c).delete_one(&User::ID.eq(&user_id))?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// `userEmail.create(email, primary, code)`: a new unverified email whose
 /// code (random unless given) is stored as an HMAC digest.
 pub fn create(
@@ -225,14 +246,18 @@ pub async fn add(
     })
     .await?;
     if let Err(error) = deliver_code(state, &value, &user.first_name, "Verify Email", &code).await {
-        // without its code the email is no use, so adding it can be retried
+        // take it back so adding it can be retried, unless it is in use by now
         edit_emails(&state.db, user, move |_, user| {
-            Ok(user
-                .emails
-                .iter()
-                .filter(|email| email.verified || email.code != item.code)
-                .cloned()
-                .collect())
+            let mut emails = user.emails.clone();
+            if emails.len() > 1 {
+                emails.retain(|email| email.verified || email.code != item.code);
+            }
+            if !emails.iter().any(|email| email.primary)
+                && let Some(first) = emails.first_mut()
+            {
+                first.primary = true;
+            }
+            Ok(emails)
         })
         .await?;
         return Err(error);
@@ -442,25 +467,48 @@ async fn replace_expired_code(
     email: &str,
     subject: &str,
 ) -> AppResult<()> {
+    let expired = user.emails[require_email_index(user, email)?].clone();
     let code = new_code();
-    let expired = user.emails[require_email_index(user, email)?].code.clone();
-    let digest = hash::digest(&state.config.jwt_secret, &code);
-    let saved = digest.clone();
-    let value = email.to_string();
-    let next = edit_emails(&state.db, user, move |_, user| {
-        let mut emails = user.emails.clone();
-        let index = require_email_index(user, &value)?;
-        if emails[index].code == expired {
-            emails[index].code = digest;
-            emails[index].created_on = js::date::now_iso();
-        }
-        Ok(emails)
-    })
-    .await?;
-    if get(&next, email).is_some_and(|item| item.code == saved) {
-        deliver_code(state, email, &user.first_name, subject, &code).await?;
+    let mut replacement = expired.clone();
+    replacement.code = hash::digest(&state.config.jwt_secret, &code);
+    replacement.created_on = js::date::now_iso();
+    if !swap_code(state, user, &expired, &replacement).await? {
+        return Ok(());
+    }
+    if let Err(error) = deliver_code(state, email, &user.first_name, subject, &code).await {
+        // the expired code can then be used again to ask for another
+        swap_code(state, user, &replacement, &expired).await?;
+        return Err(error);
     }
     Ok(())
+}
+
+/// Replaces `from`'s code with `to`'s and returns true, or does nothing when
+/// the stored code is no longer `from`'s.
+async fn swap_code(
+    state: &AppState,
+    user: &User,
+    from: &UserEmail,
+    to: &UserEmail,
+) -> AppResult<bool> {
+    let (user_id, from, to) = (user.id.clone(), from.clone(), to.clone());
+    state
+        .db
+        .transaction(move |c| {
+            let user = USER.tx(c).get_one(&User::ID.eq(&user_id))?;
+            let mut emails = user.emails;
+            let Some(item) = emails.iter_mut().find(|item| item.code == from.code) else {
+                return Ok(false);
+            };
+            item.code = to.code;
+            item.created_on = to.created_on;
+            USER.tx(c).update_one(
+                &User::ID.eq(&user_id),
+                &Patch::new().set_list(&User::EMAILS, &emails),
+            )?;
+            Ok(true)
+        })
+        .await
 }
 
 /// `userEmail.assertCodeValid(...)`: checks a submitted code. An expired code

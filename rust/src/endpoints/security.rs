@@ -230,8 +230,7 @@ async fn sign_up(payload: SignUpPayload, ctx: Ctx) -> AppResult<AuthPayload> {
     )
     .await
     {
-        // nobody can verify this account, so let them sign up again
-        USER.delete_one(db, User::ID.eq(&user.id)).await?;
+        user_email::undo_create_user(db, &user).await?;
         return Err(error);
     }
     let session =
