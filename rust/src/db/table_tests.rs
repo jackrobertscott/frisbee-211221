@@ -573,3 +573,35 @@ mod db_table {
         assert_eq!(names(&widgets), ["c", "b"]);
     }
 }
+
+#[test]
+fn child_filters_search_the_child_index_instead_of_scanning_parents() {
+    use crate::shared::schemas::{User, UserEmail};
+    use crate::testing::TestApp;
+
+    let app = TestApp::new(vec![]);
+    let mut params = Vec::new();
+    let where_sql = User::EMAILS
+        .any(UserEmail::VALUE.eq_ci("someone@example.com"))
+        .to_sql("t", &mut params);
+    let plan = app
+        .db()
+        .call_blocking(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT t.\"{}\" FROM \"{}\" t WHERE {where_sql}",
+                User::ID.sql(),
+                crate::tables::user::TABLE.sql,
+            ))?;
+            let steps = statement
+                .query_map(params_from_iter(params.iter()), |row| {
+                    row.get::<_, String>(3)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(steps)
+        })
+        .unwrap();
+    assert!(
+        !plan.iter().any(|step| step.starts_with("SCAN")),
+        "{plan:?}"
+    );
+}
