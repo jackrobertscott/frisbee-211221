@@ -901,3 +901,24 @@ mod feature_competition_load {
         assert_eq!(missing.status, 404);
     }
 }
+
+#[tokio::test]
+async fn a_double_tapped_team_sign_up_creates_one_team() {
+    let server = TestServer::start().await;
+    let admin = admin(&server).await;
+    let season = create_season(&server, &admin, json!({})).await;
+    let captain = sign_up(&server, SignUp::default()).await;
+    let payload = json!({"seasonId": season["id"], "name": "Twice", "color": COLOR});
+    let (a, b) = tokio::join!(
+        server.post_as("/TeamCurrentCreate", payload.clone(), &captain.token),
+        server.post_as("/TeamCurrentCreate", payload.clone(), &captain.token),
+    );
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    let count = TEAM
+        .count(server.db(), Team::SEASON_ID.eq(id(&season)))
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}

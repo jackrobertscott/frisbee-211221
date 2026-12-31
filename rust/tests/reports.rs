@@ -1043,3 +1043,28 @@ mod report_missing_list {
         assert_eq!(response.body, json!([]));
     }
 }
+
+#[tokio::test]
+async fn a_double_tapped_report_is_saved_once() {
+    let server = TestServer::start().await;
+    let Setup {
+        a,
+        b,
+        fixture,
+        alpha_player,
+        ..
+    } = setup(&server, json!({})).await;
+    let payload = report_payload(&fixture, &a, &b, json!({}));
+    let (first, second) = tokio::join!(
+        server.post_as("/ReportCreate", payload.clone(), &alpha_player.token),
+        server.post_as("/ReportCreate", payload.clone(), &alpha_player.token),
+    );
+    let mut statuses = [first.status, second.status];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    let count = REPORT
+        .count(server.db(), Report::FIXTURE_ID.eq(&fixture.id))
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
